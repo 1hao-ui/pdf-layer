@@ -35,9 +35,13 @@ __all__ = [
     "to_text",
     "from_text",
     "is_license_doc",
+    "sig_bytes",
 ]
 
 CONTAINER_KEY = "zti_license"
+# 容器版本**保持 1**：1.3 只是多了一个可选的 "seal" 字段，旧客户端读到
+# 不认识的字段会忽略，仍能验签通过（这对 1.2 → 1.3 的平滑升级很重要）。
+# 客户端接受 1，以及未来可能出现的更大版本号（会明确拒绝）。
 CONTAINER_VERSION = 1
 
 _TEXT_PREFIX = "ZTIL1."
@@ -47,19 +51,38 @@ _TEXT_PREFIX = "ZTIL1."
 # 构造（仅签发端）
 # ---------------------------------------------------------------------------
 
-def build(payload: dict, private_key: bytes) -> dict:
+def build(payload: dict, private_key: bytes, seal: dict | None = None) -> dict:
     """用私钥签发一份授权容器。
 
     payload 会先过 normalize，额外字段不会进入签名。
+    seal 是字体密钥封套（见 _seal.py），不属于被签名的载荷 —— 它自身用
+    授权签名导出的密钥做了认证，改一个字节就解不开。
     """
     normalized = payload_mod.normalize(payload)
     message = payload_mod.canonical_bytes(normalized)
     signature = _ed25519.sign(message, private_key)
-    return {
+    doc = {
         CONTAINER_KEY: CONTAINER_VERSION,
         "payload": normalized,
         "sig": base64.b64encode(signature).decode("ascii"),
     }
+    if seal is not None:
+        doc["seal"] = seal
+    return doc
+
+
+def sig_bytes(doc: dict) -> bytes:
+    """取授权容器里的 64 字节签名（给字体封套推导用）。"""
+    if not isinstance(doc, dict):
+        raise LicenseError(Reason.MALFORMED, "授权容器不是对象")
+    try:
+        raw = base64.b64decode(str(doc.get("sig") or "").encode("ascii"),
+                               validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError) as exc:
+        raise LicenseError(Reason.MALFORMED, "授权签名不是合法的 base64") from exc
+    if len(raw) != _ed25519.SIGNATURE_SIZE:
+        raise LicenseError(Reason.MALFORMED, "授权签名长度不对")
+    return raw
 
 
 # ---------------------------------------------------------------------------

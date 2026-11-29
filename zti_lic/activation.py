@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from . import _endpoint, license as lic, machine, net, store
+from . import _endpoint, _seal, fonts, license as lic, machine, net, store
 from ._pubkey import PUBLIC_KEY
 from .errors import LicenseError, Reason
 
@@ -62,10 +62,29 @@ def normalize_card(card: str) -> str:
 
 
 def _verify_and_store(doc: dict, product: str, machine_code_str: str) -> dict:
-    """本地验签 + 绑定/产品/期限校验，通过后落盘。"""
+    """本地验签 + 绑定/产品/期限校验，通过后落盘。
+
+    如果授权里带字体密钥封套，先在本地试着解开一次：万一服务端配置的密钥
+    和客户端字体块不匹配，这里就会失败，而不是等用户下次启动才发现字体没了。
+    """
     validated = lic.validate(doc, product=product,
                              machine_code=machine_code_str,
                              public_key=PUBLIC_KEY)
+    if _seal.is_seal(doc.get("seal")):
+        local_kid = fonts.blob_kid()
+        if local_kid and doc["seal"].get("kid") != local_kid:
+            raise LicenseError(
+                Reason.MALFORMED,
+                "服务端签发的字体密钥版本（%s）与本程序（%s）不一致，"
+                "请把软件更新到最新版后再激活。"
+                % (doc["seal"].get("kid"), local_kid))
+        try:
+            _seal.open_document_dek(doc)
+        except _seal.SealError as exc:
+            raise LicenseError(
+                Reason.MALFORMED,
+                "授权里的字体密钥与本程序不匹配，请确认软件和服务端是同一版本。"
+                "（%s）" % exc) from exc
     store.save_license(doc)
     return validated
 
@@ -88,6 +107,8 @@ def activate_with_card(card: str, product: str,
         "machine": machine_str,
         "product": product,
         "version": version or "",
+        # 客户端告诉服务端自己需要哪个 kid 的字体密钥（旧服务端会忽略）
+        "kid": fonts.blob_kid() or _seal.DEFAULT_KID,
     }
 
     result = net.post_json(

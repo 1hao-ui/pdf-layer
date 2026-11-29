@@ -27,3 +27,8 @@ def activation_url() -> str:
 
 def activate_endpoint() -> str:
     return activation_url() + "/api/activate"
+
+
+def seal_endpoint() -> str:
+    """给旧授权补发字体密钥封套（升级兼容用，不需要卡密）。"""
+    return activation_url() + "/api/seal"

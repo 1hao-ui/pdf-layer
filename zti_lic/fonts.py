@@ -7,21 +7,25 @@ ZTi-Han / ZTi-Sym 是真人手写的字形，是这个产品最核心的东西�
 打包成绿色版后，`_internal\\字体输出\\*.ttf` 是明文文件——任何人拷走文件夹
 就能直接装进 Word / Photoshop 用，甚至换个名字拿去卖。
 
-做法
-----
-    · 打包时：把字体加密成一个块 `ziti_fonts.zfp`，包里不再有可用 TTF
-    · 运行时：授权校验通过后，把字体解密还原到渲染器本来要找的位置
-    · 退出时：删掉还原出来的文件
+1.2 的做法是"一个写死的密钥 + 一个加密块"。它能挡住拷文件夹的人，但密钥
+就在 `_fontkey.py` 里，AI 逆向几分钟就能拿到。1.3 起：
+
+    只发 v2 块      DEK 由服务端签发，用授权签名封套；二进制里没有可用密钥
+    v1 块          明确拒绝，避免 1.2 的旧包变成免授权入口
+
+运行时流程
+----------
+    · 授权通过 → 用授权签名 + 机器码解开 DEK → 解密还原到渲染器要找的位置
+    · 退出时 → 删掉还原出来的文件；下次启动先清残留
 
 渲染链路（hwrender / symbols / fontcal）**一行都不用改** —— 它们本来就按
-`_MEIPASS/字体输出/ZTi-Han/pass2.ttf` 这样的路径找文件，我们把文件放回去即可，
-所以渲染速度完全不受影响（实测解密 3.8ms + 写盘 4.8ms，一次性）。
+`_MEIPASS/字体输出/ZTi-Han/pass2.ttf` 这样的路径找文件，我们把文件放回去即可。
 
-清理时机
+三道闸门
 --------
-1. 正常退出：atexit 删除还原出来的字体；
-2. 下次启动：发现上次没清干净（崩溃/强杀），先清再解密；
-3. 退出时若文件被占用（FreeType 可能还持有句柄）删不掉，就留给下次启动清。
+v2 解封前要同时满足：授权签名有效（_seal）、运行环境没被调试/注入
+（_attest）、关键代码没被改（_integrity）。任何一项不过就不推导密钥，
+结果是"字体还原失败 → 渲染回退到开源字体"，程序照常启动、不弹窗、不退出。
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ import sys
 import threading
 import zlib
 
-from ._fontkey import BLOB_NAME, BLOB_VERSION, FONT_KEY
+from ._fontkey import BLOB_NAME
 
 __all__ = [
     "seal",
@@ -42,19 +46,61 @@ __all__ = [
     "cleanup",
     "is_sealed_build",
     "blob_path",
+    "blob_kid",
     "fonts_root",
+    "font_dirs",
     "read_blob_header",
     "describe",
+    "FontKeyError",
+    "BLOB_VERSION_V2",
 ]
 
 _MAGIC = b"ZTIFONT"
+BLOB_VERSION_V2 = 2
 _MARKER = ".unsealed"
 _FONT_DIRS = ("ZTi-Han", "ZTi-Sym")
 _EXT = (".ttf", ".otf")
+_KID_MAX = 32
+
+
+def font_dirs(fonts_dir: str | None = None) -> tuple[str, ...]:
+    """要封存/还原的字库目录：内置两套 + 注册表里**启用**的自建库。
+
+    只认 `字体输出/字库索引.json` 里登记过的目录；`_` 开头的留档目录、
+    已停用的库、以及索引里没有的杂目录都不进包——发布包里的字体永远是
+    「程序真会用到的那几套」。
+    """
+    base = list(_FONT_DIRS)
+    root = fonts_dir or fonts_root()
+    try:
+        import json
+        with open(os.path.join(root, "字库索引.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        for lib in data.get("libraries") or []:
+            if lib.get("enabled") is False:
+                continue
+            d = lib.get("dir") or lib.get("id")
+            if not d or d.startswith("_") or "/" in d or "\\" in d:
+                continue
+            if os.path.isdir(os.path.join(root, d)):
+                base.append(d)
+    except Exception:
+        pass
+    out: list[str] = []
+    for d in base:
+        if d not in out:
+            out.append(d)
+    return tuple(out)
 
 _lock = threading.Lock()
 _unsealed_files: list[str] = []
 _atexit_registered = False
+_watchdog_started = False
+_watchdog_stop = threading.Event()
+
+
+class FontKeyError(ValueError):
+    """字体加密块需要授权密钥，但当前上下文给不出来。"""
 
 
 # ---------------------------------------------------------------------------
@@ -95,11 +141,11 @@ def is_sealed_build() -> bool:
 # 加密块格式
 # ---------------------------------------------------------------------------
 #
-#   magic    8 字节  b"ZTIFONT1"
-#   version  uint16
-#   count    uint16
-#   [ name_len uint16, name utf-8, size uint32, crc32 uint32 ] * count
-#   payload  各文件内容按顺序拼接后整体加密
+#   v1  magic b"ZTIFONT1" + u16 version + u16 count + entries + payload
+#   v2  magic b"ZTIFONT2" + u16 version + u8 kid_len + kid + u16 count
+#       + entries + payload
+#
+#   entry: u16 name_len, name(utf-8), u32 size, u32 crc32
 #
 # 加密：keystream = SHAKE-256(key || 头字节) 取等长，与明文做大整数异或。
 # 头部不加密（里面没有内容），但参与密钥导出，改头会导致解密出垃圾并被 CRC 抓到。
@@ -121,14 +167,9 @@ def _xor(data: bytes, stream: bytes) -> bytes:
 # 封存（构建期）
 # ---------------------------------------------------------------------------
 
-def seal(fonts_dir: str, out_path: str | None = None,
-         verbose: bool = False) -> dict:
-    """把 fonts_dir 下的字体加密成一块。
-
-    返回 {"path": 路径, "files": 文件数, "bytes": 明文字节数}。
-    """
+def _collect_entries(fonts_dir: str) -> list[tuple[str, bytes]]:
     entries = []
-    for sub in _FONT_DIRS:
+    for sub in font_dirs(fonts_dir):
         directory = os.path.join(fonts_dir, sub)
         if not os.path.isdir(directory):
             continue
@@ -139,20 +180,50 @@ def seal(fonts_dir: str, out_path: str | None = None,
             if not os.path.isfile(path):
                 continue
             with open(path, "rb") as f:
-                data = f.read()
-            entries.append((sub + "/" + name, data))
+                entries.append((sub + "/" + name, f.read()))
+    return entries
 
-    if not entries:
-        raise FileNotFoundError("没找到任何字体文件：%s" % fonts_dir)
 
-    header = _MAGIC + b"1" + struct.pack("<HH", BLOB_VERSION, len(entries))
+def _build_header(entries, kid: str | None) -> bytes:
+    kid_raw = (kid or "z1").encode("ascii")
+    if not 1 <= len(kid_raw) <= _KID_MAX:
+        raise ValueError("kid 长度不合法")
+    header = _MAGIC + b"2"
+    header += struct.pack("<H", BLOB_VERSION_V2) + bytes([len(kid_raw)]) + kid_raw
+    header += struct.pack("<H", len(entries))
     for name, data in entries:
         raw = name.encode("utf-8")
         header += struct.pack("<H", len(raw)) + raw
         header += struct.pack("<II", len(data), zlib.crc32(data) & 0xFFFFFFFF)
+    return header
 
+
+def seal(fonts_dir: str, out_path: str | None = None,
+         verbose: bool = False, dek: bytes | None = None,
+         kid: str | None = None) -> dict:
+    """把 fonts_dir 下的字体加密成一块（**只生成 v2，必须提供 DEK**）。
+
+    DEK 由服务端持有；构建机从 `keys/font_dek_<kid>.txt` 读取后传进来。
+    这样发布包里不存在任何能独立解密字体的密钥。
+
+    返回 {"path","files","bytes","version","kid"}。
+    """
+    entries = _collect_entries(fonts_dir)
+    if not entries:
+        raise FileNotFoundError("没找到任何字体文件：%s" % fonts_dir)
+    if dek is None:
+        raise ValueError(
+            "必须提供 32 字节内容密钥（DEK）：先运行 tools/seal_fonts.py，"
+            "构建时从 keys/font_dek_<kid>.txt 读取")
+    dek = bytes(dek)
+    if len(dek) != 32:
+        raise ValueError("dek 必须是 32 字节")
+    kid_text = (kid or "z1").strip() or "z1"
+    key, version = dek, BLOB_VERSION_V2
+
+    header = _build_header(entries, kid_text)
     plain = b"".join(data for _name, data in entries)
-    cipher = _xor(plain, _keystream(FONT_KEY, header, len(plain)))
+    cipher = _xor(plain, _keystream(key, header, len(plain)))
 
     out_path = out_path or os.path.join(fonts_dir, BLOB_NAME)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -161,10 +232,12 @@ def seal(fonts_dir: str, out_path: str | None = None,
         f.write(cipher)
 
     info = {"path": out_path, "files": len(entries),
-            "bytes": len(plain), "header": len(header)}
+            "bytes": len(plain), "header": len(header),
+            "version": version, "kid": kid_text}
     if verbose:
-        print("已封存 %d 个字体 / %.2f MB -> %s"
-              % (len(entries), len(plain) / 1048576, out_path))
+        print("已封存 %d 个字体 / %.2f MB -> %s（v%d%s）"
+              % (len(entries), len(plain) / 1048576, out_path, version,
+                 "，kid=%s" % kid_text if kid_text else ""))
     return info
 
 
@@ -173,25 +246,54 @@ def seal(fonts_dir: str, out_path: str | None = None,
 # ---------------------------------------------------------------------------
 
 def read_blob_header(path: str) -> dict:
-    """解析加密块头部，返回 {"version", "entries": [(name, size, crc)]}。"""
+    """解析加密块头部，返回 {"version","kid","entries","header_len"}。"""
     with open(path, "rb") as f:
-        head = f.read(12)
-        if len(head) < 12 or head[:7] != _MAGIC[:7] or head[7:8] != b"1":
+        head = f.read(8)
+        if len(head) < 8 or head[:7] != _MAGIC:
             raise ValueError("不是本程序的字体数据块")
-        version, count = struct.unpack("<HH", head[8:12])
+        if head[7:8] == b"1":
+            version, count = struct.unpack("<HH", f.read(4))
+            kid = None
+        elif head[7:8] == b"2":
+            version = struct.unpack("<H", f.read(2))[0]
+            kid_len = f.read(1)
+            if not kid_len:
+                raise ValueError("字体数据块头部不完整")
+            kid = f.read(kid_len[0]).decode("ascii", "replace")
+            count = struct.unpack("<H", f.read(2))[0]
+        else:
+            raise ValueError("字体数据块版本无法识别")
         entries = []
         for _ in range(count):
             raw_len = f.read(2)
+            if len(raw_len) != 2:
+                raise ValueError("字体数据块头部不完整")
             name_len = struct.unpack("<H", raw_len)[0]
             name = f.read(name_len).decode("utf-8")
             size, crc = struct.unpack("<II", f.read(8))
             entries.append((name, size, crc))
         header_len = f.tell()
-    return {"version": version, "entries": entries, "header_len": header_len}
+    return {"version": version, "kid": kid, "entries": entries,
+            "header_len": header_len}
 
 
-def unseal(blob: str | None = None, target_root: str | None = None) -> list[str]:
-    """把加密块解密还原成字体文件，返回写出的路径列表。"""
+def blob_kid(blob: str | None = None) -> str | None:
+    """当前字体块的 kid（v1 返回 None）。"""
+    blob = blob or blob_path()
+    if not blob:
+        return None
+    try:
+        return read_blob_header(blob)["kid"]
+    except (OSError, ValueError):
+        return None
+
+
+def unseal(blob: str | None = None, target_root: str | None = None,
+           dek: bytes | None = None) -> list[str]:
+    """把加密块解密还原成字体文件，返回写出的路径列表。
+
+    只接受 v2 块，且必须传入 32 字节 dek；v1 块或缺少 dek 一律抛 FontKeyError。
+    """
     blob = blob or blob_path()
     if not blob:
         return []
@@ -200,9 +302,17 @@ def unseal(blob: str | None = None, target_root: str | None = None) -> list[str]
     with open(blob, "rb") as f:
         raw = f.read()
     info = read_blob_header(blob)
+    if info["version"] < BLOB_VERSION_V2:
+        raise FontKeyError(
+            "这是 1.2 的旧版字体块（v1，静态密钥），1.3 不再支持。"
+            "请使用 1.3 的完整安装包（会用明文 TTF 重新封存成 v2）。")
+    if dek is None or len(dek) != 32:
+        raise FontKeyError("字体已用授权密钥加密，当前没有可用密钥")
+    key = bytes(dek)
+
     header = raw[:info["header_len"]]
     cipher = raw[info["header_len"]:]
-    plain = _xor(cipher, _keystream(FONT_KEY, header, len(cipher)))
+    plain = _xor(cipher, _keystream(key, header, len(cipher)))
 
     written = []
     offset = 0
@@ -219,6 +329,54 @@ def unseal(blob: str | None = None, target_root: str | None = None) -> list[str]
     return written
 
 
+def _watchdog() -> None:
+    """后台看门狗：启动后再附加调试器/注入时，把已还原的字体删掉。
+
+    反调试只在解封前查一次；有人可能在程序跑起来后再挂调试器去 dump 明文。
+    这个线程每 15 秒复查一次，命中就删字体并退出。它挡不住能改线程的人，
+    但把"attach 之后慢慢翻目录"的窗口关掉了。
+    """
+    import time
+    while not _watchdog_stop.wait(15):
+        try:
+            from . import _attest
+            if not _attest.runtime_ok(force=True):
+                cleanup()
+                return
+        except Exception:
+            continue
+
+
+def _start_watchdog() -> None:
+    global _watchdog_started
+    if _watchdog_started or not getattr(sys, "frozen", False):
+        return
+    _watchdog_started = True
+    try:
+        thread = threading.Thread(target=_watchdog, name="zti-guard",
+                                  daemon=True)
+        thread.start()
+    except Exception:
+        _watchdog_started = False
+
+
+def _runtime_trusted() -> tuple[bool, str]:
+    """反调试 + 代码完整性。任何一项不过，字体密钥就不该被推导。"""
+    try:
+        from . import _attest
+        if not _attest.runtime_ok():
+            return False, "运行环境自检未通过"
+    except Exception as exc:
+        return False, "运行环境自检异常：%r" % (exc,)
+    try:
+        from . import _integrity
+        if not _integrity.verify():
+            return False, "代码完整性校验未通过"
+    except Exception as exc:
+        return False, "代码完整性校验异常：%r" % (exc,)
+    return True, ""
+
+
 def _remove(paths: list[str]) -> int:
     removed = 0
     for path in paths:
@@ -232,7 +390,7 @@ def _remove(paths: list[str]) -> int:
 
 def _cleanup_stale(target_root: str) -> None:
     """清掉上次异常退出留下的明文（先清再解密，避免长期滞留）。"""
-    for sub in _FONT_DIRS:
+    for sub in font_dirs(target_root):
         directory = os.path.join(target_root, sub)
         if not os.path.isdir(directory):
             continue
@@ -272,12 +430,16 @@ def cleanup() -> int:
     return removed
 
 
-def ensure_unsealed() -> bool:
+def ensure_unsealed(doc: dict | None = None, product: str = "ziti",
+                    app_version: str | None = None) -> bool:
     """确保字体文件可用。幂等、线程安全。
 
     · 非打包态（源码运行）：字体本来就是明文，直接返回 True；
     · 没有加密块：说明这版没加密，也返回 True；
-    · 有加密块：解密还原。成功返回 True，失败抛异常（由调用方决定怎么提示）。
+    · v2 块：必须传授权容器 doc，先在本地重新验签 + 校验本机机器码，
+      再用**本机机器码**派生的 KEK 解封套。即使有人把 guard.require 补丁掉，
+      字体这条路径仍然要求"授权有效 + 是这台机器 + 环境可信 + 代码没改"，
+      缺一项就抛 FontKeyError，由 guard 记录日志并回退到开源字体。
     """
     global _atexit_registered, _unsealed_files
 
@@ -294,8 +456,67 @@ def ensure_unsealed() -> bool:
         if _unsealed_files:
             return True                  # 本次已经还原过
 
+        try:
+            from . import _console
+            _console.debug_log("fonts: 开始解封 %s" % blob)
+        except Exception:
+            pass
+        header = read_blob_header(blob)
+        dek = None
+        if header["version"] >= BLOB_VERSION_V2:
+            if doc is None:
+                raise FontKeyError("字体已加密：缺少授权信息")
+            from . import _clock, _seal, license as lic, machine as machine_mod
+            from ._pubkey import PUBLIC_KEY
+            local_machine = machine_mod.machine_code()
+            effective_today = _clock.effective_today()
+            try:
+                from . import _console
+                _console.debug_log("fonts: 校验授权与本机 %s" % local_machine)
+            except Exception:
+                pass
+            # 关键：不信任调用方已经校验过 —— 字体路径自己再验一遍签名、
+            # 产品、期限和**本机机器码**，并让封套的 KEK 也必须用本机机器码。
+            try:
+                lic.validate(doc, product=product,
+                             machine_code=local_machine,
+                             public_key=PUBLIC_KEY,
+                             app_version=app_version,
+                             today=effective_today)
+            except Exception as exc:
+                raise FontKeyError("授权校验未通过：%s"
+                                   % getattr(exc, "message", exc)) from exc
+            try:
+                from . import _console
+                _console.debug_log("fonts: 授权校验通过，准备解封套")
+            except Exception:
+                pass
+            seal = doc.get("seal") or {}
+            if header.get("kid") and seal.get("kid") != header["kid"]:
+                raise FontKeyError("字体密钥版本与授权不匹配（kid）")
+            dek = _seal.open_document_dek(doc, machine=local_machine)
+            try:
+                from . import _console
+                _console.debug_log("fonts: 封套已解开，开始环境/完整性自检")
+            except Exception:
+                pass
+
+            trusted, why = _runtime_trusted()
+            if not trusted:
+                try:
+                    from . import _console
+                    _console.debug_log("fonts: 拒绝解封（%s）" % why)
+                except Exception:
+                    pass
+                raise FontKeyError(why)
+            try:
+                from . import _console
+                _console.debug_log("fonts: 自检通过，开始还原 %s" % target_root)
+            except Exception:
+                pass
+
         _cleanup_stale(target_root)
-        written = unseal(blob, target_root)
+        written = unseal(blob, target_root, dek=dek)
         _unsealed_files = written
 
         try:
@@ -311,6 +532,7 @@ def ensure_unsealed() -> bool:
             import atexit
             atexit.register(cleanup)
             _atexit_registered = True
+        _start_watchdog()
         return True
 
 
@@ -319,4 +541,11 @@ def describe() -> str:
     blob = blob_path()
     if blob is None:
         return "字体未加密（源码态或未封存的包），直接从磁盘读取 TTF"
-    return "字体已加密：%s" % blob
+    try:
+        info = read_blob_header(blob)
+        version, kid = info["version"], info["kid"]
+    except (OSError, ValueError):
+        version, kid = 0, None
+    if version >= BLOB_VERSION_V2:
+        return "字体已加密 v2（kid=%s）：%s，需授权密钥" % (kid or "?", blob)
+    return "字体是旧版 v1 块（1.3 不支持，请用 1.3 完整安装包）：%s" % blob

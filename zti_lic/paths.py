@@ -17,7 +17,6 @@ import sys
 
 APP_FOLDER = "ZTi"
 LICENSE_FILENAME = "license.dat"
-TRIAL_FILENAME = "trial.json"
 MACHINE_ID_FILENAME = "machine.id"
 
 _ENV_OVERRIDE = "ZTI_DATA_DIR"
@@ -100,29 +99,6 @@ def license_write_candidates() -> list[str]:
     for path in _portable_fallback(LICENSE_FILENAME):
         if os.path.abspath(path) != os.path.abspath(primary):
             out.append(path)
-    return out
-
-
-def trial_path() -> str:
-    return os.path.join(appdata_dir(), TRIAL_FILENAME)
-
-
-def trial_candidates() -> list[str]:
-    """试用记录的**写入**位置（同 license：用户目录优先、exe 同目录兜底）。"""
-    primary = os.path.join(appdata_dir(), TRIAL_FILENAME)
-    out = [primary]
-    for path in _portable_fallback(TRIAL_FILENAME):
-        if os.path.abspath(path) != os.path.abspath(primary):
-            out.append(path)
-    return out
-
-
-def trial_read_candidates() -> list[str]:
-    """试用记录的**读取**位置：写入位置 + 用户目录（源码态也要能读到旧的）。"""
-    out = list(trial_candidates())
-    primary = os.path.join(appdata_dir(), TRIAL_FILENAME)
-    if os.path.abspath(primary) not in [os.path.abspath(p) for p in out]:
-        out.insert(0, primary)
     return out
 
 

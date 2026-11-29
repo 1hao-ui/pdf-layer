@@ -29,10 +29,6 @@ class Reason(str, Enum):
     EXPIRED = "expired"                    # 已过有效期
     VERSION_TOO_NEW = "version_too_new"    # 软件版本超出授权上限
 
-    # ---- 试用 ----
-    TRIAL = "trial"                        # 试用期内，可用
-    TRIAL_EXPIRED = "trial_expired"        # 试用已到期
-
     # ---- 内部 ----
     INTERNAL = "internal"                  # 采集指纹等内部异常
 
@@ -47,8 +43,6 @@ _MESSAGES = {
     Reason.NOT_LICENSED: "本授权不包含「{app}」的使用权。",
     Reason.EXPIRED: "授权已于 {date} 到期。",
     Reason.VERSION_TOO_NEW: "本授权最高支持到 {ver}，当前版本超出了范围。",
-    Reason.TRIAL: "试用还剩 {days} 天。",
-    Reason.TRIAL_EXPIRED: "试用期已结束。",
     Reason.INTERNAL: "授权校验出现内部错误。",
     Reason.OK: "授权正常。",
 }

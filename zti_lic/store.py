@@ -68,13 +68,13 @@ def atomic_write(path: str, text: str) -> None:
         raise
 
 
-def load_license() -> dict:
-    """读取授权文件。
+def _load_doc(candidates) -> dict:
+    """从若干候选路径里读第一个能解析的授权容器。
 
     返回解析后的容器字典；找不到抛 NO_LICENSE，找到了但都解析失败抛 MALFORMED。
     """
     last_error: LicenseError | None = None
-    for path in paths.license_candidates():
+    for path in candidates:
         try:
             if not os.path.isfile(path):
                 continue
@@ -105,6 +105,11 @@ def load_license() -> dict:
     if last_error is not None:
         raise last_error
     raise LicenseError(Reason.NO_LICENSE)
+
+
+def load_license() -> dict:
+    """读取购买授权文件。"""
+    return _load_doc(paths.license_candidates())
 
 
 def save_license(doc: dict) -> str:

@@ -16,14 +16,11 @@ from __future__ import annotations
 import os
 import sys
 
-from . import activation, license as lic, machine, paths
+from . import activation, license as lic, machine
 from ._pubkey import PUBLIC_KEY
 from .errors import LicenseError, Reason
 
-__all__ = ["run_activation", "maybe_notify_trial"]
-
-_NOTICE_FILENAME = "trial_notice.txt"
-_NOTICE_DAYS = 3          # 试用只剩这么多天时开始提醒
+__all__ = ["run_activation"]
 
 
 # ---------------------------------------------------------------------------
@@ -48,28 +45,6 @@ def run_activation(status, mode: str = "auto", app_version: str | None = None) -
     return False
 
 
-def maybe_notify_trial(status, mode: str = "auto") -> None:
-    """试用快到期时提醒一次（每天最多一次）。"""
-    days = getattr(status, "days_left", 0) or 0
-    if days <= 0 or days > _NOTICE_DAYS:
-        return
-    if not _should_notify_today():
-        return
-    text = ("试用还剩 %d 天。\n到期后将无法继续使用，但已保存的项目和导出文件不受影响。"
-            % days)
-    mode = _resolve_mode(mode)
-    if mode == "tk":
-        try:
-            _simple_message("试用提醒", text, kind="info")
-            _mark_notified()
-            return
-        except Exception:
-            pass
-    from . import _console
-    _console.ensure_utf8_console()
-    _console.eprint(text)
-    _mark_notified()
-
 def _resolve_mode(mode: str) -> str:
     if mode in ("tk", "console", "none"):
         return mode
@@ -79,34 +54,6 @@ def _resolve_mode(mode: str) -> str:
         return "tk"
     except Exception:
         return "console"
-
-
-# ---------------------------------------------------------------------------
-# 每日提醒节流
-# ---------------------------------------------------------------------------
-
-def _notice_path() -> str:
-    return os.path.join(paths.appdata_dir(), _NOTICE_FILENAME)
-
-
-def _should_notify_today(now=None) -> bool:
-    import datetime as _dt
-    today = (now or _dt.date.today()).isoformat()
-    try:
-        with open(_notice_path(), "r", encoding="utf-8") as f:
-            return f.read().strip() != today
-    except OSError:
-        return True
-
-
-def _mark_notified(now=None) -> None:
-    import datetime as _dt
-    today = (now or _dt.date.today()).isoformat()
-    try:
-        with open(_notice_path(), "w", encoding="utf-8") as f:
-            f.write(today)
-    except OSError:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -416,20 +363,6 @@ def _center(window) -> None:
         window.geometry("+%d+%d" % ((sw - w) // 2, (sh - h) // 3))
     except Exception:
         pass
-
-
-def _simple_message(title: str, text: str, kind: str = "info") -> None:
-    import tkinter as tk
-    from tkinter import messagebox
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        if kind == "error":
-            messagebox.showerror(title, text)
-        else:
-            messagebox.showinfo(title, text)
-    finally:
-        root.destroy()
 
 
 # ---------------------------------------------------------------------------

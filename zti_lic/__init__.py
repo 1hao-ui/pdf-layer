@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "1.3.0"
 
 from .errors import LicenseError, Reason, message_for  # noqa: E402
 from .guard import EXIT_CODE, Status, check, require  # noqa: E402

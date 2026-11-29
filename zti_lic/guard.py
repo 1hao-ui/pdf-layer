@@ -5,20 +5,32 @@
     require(product)  门禁 —— 三个入口 main() 开头各加一行
 
 设计约束（对应 README 与 01 文档的红线）
-----------------------------------------
+---------------------------------------
 1. 跳过开关由 require 自己判断，入口不用各写一遍；
 2. 不依赖 tkinter（ai_api 是 headless 的），UI 由 ui 模块按需降级；
 3. 任何异常都不能把堆栈甩给用户，失败一律给中文人话；
 4. 只读不改用户数据 —— 授权失败绝不删除 out/ 和项目 JSON。
+
+1.3：没有试用期
+---------------
+只有一份有效的购买授权才能使用。没有授权 → 激活界面，不提供"先试用 7 天"：
+
+    · 试用会释放完整手写字体，等于给破解者一个合法入口；
+    · 试用记录纯本地，删掉就能重置，挡不住想白用的人；
+    · 与其做一个会被绕过的试用，不如把资源花在密钥绑定上。
+
+字体解锁失败（没授权、环境被调试、代码被改）不会阻断启动：渲染器回退到
+开源字体，程序照常打开。这是"静默降级"策略，见 fonts.py 的三道闸门。
 """
 
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import sys
 import time as _time
 
-from . import license as lic, machine, store, trial
+from . import license as lic, machine, store
 from ._pubkey import PUBLIC_KEY
 from .errors import LicenseError, Reason, message_for
 
@@ -57,30 +69,27 @@ class Status:
     而本包在三个 exe 的启动路径上，不值得为一个数据结构付这个钱。
     """
 
-    __slots__ = ("product", "licensed", "trial", "days_left", "machine_code",
-                 "payload", "reason", "message", "license_error", "trial_info")
+    __slots__ = ("product", "licensed", "machine_code", "payload", "reason",
+                 "message", "license_error", "doc", "needs_seal")
 
     def __init__(self, product: str, licensed: bool = False,
-                 trial: bool = False, days_left: int = 0,
                  machine_code: str = "", payload: dict | None = None,
                  reason: Reason = Reason.OK, message: str = "",
                  license_error: LicenseError | None = None,
-                 trial_info: dict | None = None):
+                 doc: dict | None = None, needs_seal: bool = False):
         self.product = product
         self.licensed = licensed
-        self.trial = trial
-        self.days_left = days_left
         self.machine_code = machine_code
         self.payload = payload
         self.reason = reason
         self.message = message
         self.license_error = license_error
-        self.trial_info = trial_info if trial_info is not None else {}
+        self.doc = doc
+        self.needs_seal = needs_seal
 
     @property
     def usable(self) -> bool:
-        """当前能不能继续用（授权有效或试用未过期）。"""
-        return bool(self.licensed or self.trial)
+        return bool(self.licensed)
 
     def describe(self) -> str:
         if self.licensed:
@@ -90,18 +99,34 @@ class Status:
             if serial:
                 return "已授权（%s）%s" % (serial, tail)
             return "已授权%s" % tail
-        if self.trial:
-            return "试用中，还剩 %d 天" % self.days_left
         return self.message or message_for(self.reason)
 
     def __repr__(self) -> str:
-        return "Status(%r, licensed=%r, trial=%r, reason=%r)" % (
-            self.product, self.licensed, self.trial,
+        return "Status(%r, licensed=%r, reason=%r)" % (
+            self.product, self.licensed,
             getattr(self.reason, "value", self.reason))
 
 
-def check(product: str, app_version: str | None = None) -> Status:
-    """查询某产品的授权状态。**不会弹窗，也不会退出进程。**
+def _needs_seal(doc: dict | None) -> bool:
+    """这份授权是否缺字体封套（1.2 旧授权升级后要走补发流程）。"""
+    try:
+        from . import _seal, fonts
+        if not fonts.is_sealed_build():
+            return False
+        kid = fonts.blob_kid()
+        if kid is None:
+            return False
+        seal = (doc or {}).get("seal")
+        if not _seal.is_seal(seal):
+            return True
+        return seal.get("kid") != kid
+    except Exception:
+        return False
+
+
+def check(product: str, app_version: str | None = None,
+          today: _dt.date | None = None) -> Status:
+    """查询某产品的授权状态。**不会弹窗、不会联网、也不会退出进程。**
 
     可能抛出的异常都在内部收敛掉了；返回值里 reason 说明具体状态。
     """
@@ -113,15 +138,25 @@ def check(product: str, app_version: str | None = None) -> Status:
         status.message = "无法读取本机硬件信息：%s" % exc
         return status
 
-    # 1) 先看有没有有效授权
+    # 时钟回拨：判定用的"今天"不会早于见过的最晚日期
+    effective = today
+    try:
+        from . import _clock
+        effective = _clock.effective_today(today)
+    except Exception:
+        effective = today or _dt.date.today()
+
     try:
         doc = store.load_license()
         payload = lic.validate(doc, product=product,
                                machine_code=status.machine_code,
                                public_key=PUBLIC_KEY,
-                               app_version=app_version)
-        status.licensed = True
+                               app_version=app_version,
+                               today=effective)
+        status.doc = doc
         status.payload = payload
+        status.needs_seal = _needs_seal(doc)
+        status.licensed = True
         status.reason = Reason.OK
         return status
     except LicenseError as exc:
@@ -133,26 +168,10 @@ def check(product: str, app_version: str | None = None) -> Status:
         status.message = "授权校验出现内部错误：%s" % exc
         status.license_error = LicenseError(Reason.INTERNAL, status.message)
 
-    # 2) 没有有效授权，看试用
-    try:
-        info = trial.trial_status()
-        status.trial_info = info
-        status.days_left = int(info.get("days_left") or 0)
-        status.trial = bool(info.get("active"))
-    except Exception:
-        status.trial = False
-        status.days_left = 0
-
-    if status.trial:
-        # 试用中：保留 license_error 供界面显示"你有一份授权但不对"
-        status.reason = Reason.TRIAL
-    elif status.reason in (Reason.OK, Reason.NO_LICENSE):
-        # 根本没有授权文件、试用也到期了 —— 这时"试用已结束"比
-        # "未找到授权文件"更贴近用户实际感受，也更能指引他去激活。
-        status.reason = Reason.TRIAL_EXPIRED
-        status.message = message_for(Reason.TRIAL_EXPIRED)
-    # 其它情况（签名不对 / 绑了别的机器 / 已过期）保留具体原因，更利于排查
-
+    # 没有授权文件时，用"未激活"而不是"内部错误"引导用户去激活
+    if status.reason == Reason.OK:
+        status.reason = Reason.NO_LICENSE
+        status.message = message_for(Reason.NO_LICENSE)
     return status
 
 
@@ -173,23 +192,41 @@ def should_bypass(argv, bypass_flags) -> bool:
     if any(flag in args for flag in (bypass_flags or ())):
         return True
     if any(flag in args for flag in QA_FLAGS):
-        import os
         return os.environ.get(QA_ENV) == "1"
     return False
 
 
-def _unseal_fonts() -> None:
-    """解锁手写字体（授权/试用通过之后才调用）。
+def _unseal_fonts(product: str, status: Status | None = None,
+                  app_version: str | None = None) -> None:
+    """解锁手写字体（授权通过之后才调用）。
 
     失败不阻断启动：字体缺失时渲染器会自动回退到开源字体，
     程序还能用（只是字迹不对），比直接崩掉好。原因写进调试日志供排查。
     """
     try:
+        _trace("unseal enter")
         from . import _console, fonts
+        _trace("unseal fonts imported sealed=%r" % fonts.is_sealed_build())
+        try:
+            _console.debug_log(
+                "fonts: 入口 frozen=%r meipass=%r sealed=%r root=%r"
+                % (getattr(sys, "frozen", False), getattr(sys, "_MEIPASS", None),
+                   fonts.is_sealed_build(), fonts.fonts_root()))
+        except Exception:
+            pass
         if not fonts.is_sealed_build():
             return
+        doc = status.doc if status is not None else None
+        if doc is None and status is None:
+            # --smoke 等跳过授权的场景：如果本机本来就有有效授权，顺手解锁
+            try:
+                probe = check(product, app_version=app_version)
+                if probe.doc is not None:
+                    doc = probe.doc
+            except Exception:
+                doc = None
         started = _time.perf_counter()
-        fonts.ensure_unsealed()
+        fonts.ensure_unsealed(doc, product=product, app_version=app_version)
         _console.debug_log("fonts: 已解锁，耗时 %.1f ms"
                            % ((_time.perf_counter() - started) * 1000))
     except Exception as exc:
@@ -200,27 +237,62 @@ def _unseal_fonts() -> None:
             pass
 
 
+def _refresh_seal(product: str, status: Status,
+                  app_version: str | None) -> Status:
+    """旧授权缺封套时，联网补一份（不打扰用户）。"""
+    if not status.needs_seal:
+        return status
+    from . import sealrefresh
+    try:
+        sealrefresh.refresh_seal(status.doc)
+    except Exception as exc:
+        try:
+            from . import _console
+            _console.debug_log("seal: 补发失败 %r" % (exc,))
+        except Exception:
+            pass
+        return status
+    refreshed = check(product, app_version=app_version)
+    return refreshed if refreshed.licensed else status
+
+
+def _trace(message: str) -> None:
+    """可选启动追踪：设 ZTI_TRACE=1 时写 %TEMP%\\zti_trace.log。
+
+    窗口程序没有控制台，排查"为什么没走到授权/字体流程"时只能靠落盘。
+    默认关闭，不影响正常用户。
+    """
+    if os.environ.get("ZTI_TRACE") != "1":
+        return
+    try:
+        path = os.path.join(os.environ.get("TEMP") or ".", "zti_trace.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%d %s\n" % (os.getpid(), message))
+    except Exception:
+        pass
+
+
 def require(product: str,
             *,
             ui: str = "auto",
             argv=None,
             bypass=BYPASS_FLAGS,
-            app_version: str | None = None,
-            notify_trial: bool = True) -> Status:
+            app_version: str | None = None) -> Status:
     """授权门禁。通过则返回 Status；不通过则走激活流程，仍失败就结束进程。
 
     参数
     ----
-    product      授权单元。1.2 起整个产品只有一个："ziti"
+    product      授权单元。1.3 起整个产品只有一个："ziti"
     ui           "auto" | "tk" | "console"；auto 有 tkinter 就用图形界面
     argv         入口收到的原始参数（要在 argparse 之前传入，才能看到 --smoke）
     bypass       跳过授权的开关清单，默认 ("--smoke",)
-    notify_trial 试用期内是否提示剩余天数
     """
+    _trace("require enter product=%r argv=%r" % (product, argv))
     if should_bypass(argv, bypass):
         # 自检/诊断也要能跑真实字体路径，否则打包自检等于没测
-        _unseal_fonts()
-        return Status(product=product, licensed=False, trial=True,
+        _trace("require bypassed")
+        _unseal_fonts(product, None, app_version)
+        return Status(product=product, licensed=False,
                       reason=Reason.OK, message="自检模式，已跳过授权")
 
     # 启动时记一笔：数据目录在哪、能不能写。窗口程序没有控制台，
@@ -242,20 +314,13 @@ def require(product: str,
             pass
 
     status = check(product, app_version=app_version)
+    status = _refresh_seal(product, status, app_version)
+
     if status.licensed:
-        _unseal_fonts()
-        return status
-    if status.trial:
-        _unseal_fonts()
-        if notify_trial:
-            try:
-                from . import ui as ui_mod
-                ui_mod.maybe_notify_trial(status, mode=ui)
-            except Exception:
-                pass
+        _unseal_fonts(product, status, app_version)
         return status
 
-    # 走到这里：没有授权，试用也过期了 → 必须激活
+    # 走到这里：没有授权，必须激活
     try:
         from . import ui as ui_mod
         activated = ui_mod.run_activation(status, mode=ui, app_version=app_version)
@@ -267,7 +332,9 @@ def require(product: str,
 
     if activated:
         refreshed = check(product, app_version=app_version)
+        refreshed = _refresh_seal(product, refreshed, app_version)
         if refreshed.licensed:
+            _unseal_fonts(product, refreshed, app_version)
             return refreshed
 
     raise SystemExit(EXIT_CODE)
