@@ -633,13 +633,25 @@ $env:HANDWRITE_LLM_MODEL    = "deepseek-chat"                 # 可省
 
 ```json
 // 方式二：pdf-layer/llm.json（已 gitignore，不会进公开仓库）
-{"base_url": "https://api.deepseek.com/v1",
+{"provider": "deepseek",
+ "base_url": "https://api.deepseek.com/v1",
  "api_key": "sk-...", "model": "deepseek-chat"}
 ```
 
-其他 OpenAI 兼容服务/本地模型同理：`base_url` 指向 `.../v1` 即可；
-本地 Ollama 填 `http://127.0.0.1:11434/v1`，**不需要 api_key**。
+`provider` 是内置服务商 id（`deepseek` / `qwen` / `kimi` / `glm` /
+`doubao` / `siliconflow` / `hunyuan` / `minimax` / `stepfun` / `qianfan` /
+`openrouter` / `openai` / `gemini` / `custom`），可省略；省略时按
+`base_url` 反查。只写 `provider` + `api_key` 时，地址和推荐模型自动补全。
+
+思考模式：`HANDWRITE_LLM_THINKING` 或 `llm.json` 的 `thinking`，取值
+`off` / `auto`（默认）/ `high`。`high` 会按服务商翻译成对应参数——
+DeepSeek `thinking`+`reasoning_effort`、通义 `enable_thinking`、
+GLM/豆包/Kimi `thinking.type`、Gemini `thinking_config`、
+OpenRouter `reasoning`、其余 `reasoning_effort`；服务商不认时自动去掉重试。
+
+其他 OpenAI 兼容服务选 `custom`，`base_url` 指向 `.../v1` 即可。
 扫描件题干截图默认会发给模型（`HANDWRITE_LLM_VISION=1`），纯文本模型可设为 `0`。
+图形界面「AI 设置」里可以直接选服务商、填 Key、点「测试连接」和「获取模型」。
 
 ### 8.2 端点
 

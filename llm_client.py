@@ -20,11 +20,13 @@
                              图形界面「AI 设置」里也能改）
 
 配置文件 llm.json 示例（放在 pdf-layer 下，别提交到公开仓库）：
-    {"base_url": "https://api.deepseek.com/v1",
-     "api_key": "sk-...", "model": "deepseek-chat"}
+    {"provider": "deepseek", "api_key": "sk-...",
+     "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"}
 
-任何 OpenAI 兼容服务都行：DeepSeek、OpenAI、通义/Kimi/GLM 兼容接口、
-本地 Ollama（http://127.0.0.1:11434/v1，无需 api_key）等。
+普通用户不用记地址和模型名：程序内置了常见服务商（DeepSeek / 通义千问 /
+Kimi / 智谱 GLM / 豆包 / 硅基流动 / 腾讯混元 / MiniMax / 阶跃 /
+百度千帆 / OpenRouter / OpenAI / Gemini），在「AI 设置」里选服务商、
+粘贴 API Key 即可；地址与模型会自动带出，也能「获取模型」实时刷新。
 """
 from __future__ import annotations
 
@@ -53,6 +55,114 @@ DEFAULT_UA = "ZTi-Handwriting/1.2"
 _OPENCODE_HOSTS = ("opencode.ai", "www.opencode.ai")
 _SESSION_ID = "zti-" + uuid.uuid4().hex
 
+# ---------------------------------------------------------------- 服务商预设
+# 设计目标：普通用户**只填 API Key**。选一个服务商 → base_url 和推荐模型自动带出。
+# models 第一项是该服务商的推荐模型；界面上的「获取模型」会实时拉 /models
+# 纠正过期/改名的模型，所以这里不必追着官方发布节奏改。
+# key_url 只用于界面上的「去哪拿 Key」按钮。
+PROVIDERS = [
+    {"id": "deepseek", "name": "DeepSeek（推荐）",
+     "base_url": "https://api.deepseek.com/v1",
+     "models": ["deepseek-v4-pro", "deepseek-flash", "deepseek-reasoner", "deepseek-chat"],
+     "key_url": "https://platform.deepseek.com/api_keys"},
+    {"id": "qwen", "name": "通义千问（阿里云百炼）",
+     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+     "models": ["qwen4-max", "qwen3.8-flash", "qwen-plus"],
+     "key_url": "https://bailian.console.aliyun.com/"},
+    {"id": "kimi", "name": "Kimi（月之暗面）",
+     "base_url": "https://api.moonshot.cn/v1",
+     "models": ["kimi-k3", "kimi-k3.1-pro", "kimi-k2.7-code"],
+     "key_url": "https://platform.moonshot.cn/console/api-keys"},
+    {"id": "glm", "name": "智谱 GLM",
+     "base_url": "https://open.bigmodel.cn/api/paas/v4",
+     "models": ["glm-5.3", "glm-5.2", "glm-4.6"],
+     "key_url": "https://open.bigmodel.cn/usercenter/apikeys"},
+    {"id": "doubao", "name": "豆包（火山方舟）",
+     "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+     "models": ["doubao-seed-2-1-pro-260915"],
+     "key_url": "https://console.volcengine.com/ark"},
+    {"id": "siliconflow", "name": "硅基流动 SiliconFlow",
+     "base_url": "https://api.siliconflow.cn/v1",
+     "models": ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-235B-A22B"],
+     "key_url": "https://cloud.siliconflow.cn/account/ak"},
+    {"id": "hunyuan", "name": "腾讯混元",
+     "base_url": "https://api.hunyuan.cloud.tencent.com/v1",
+     "models": ["hunyuan-turbos-latest", "hunyuan-t1-latest"],
+     "key_url": "https://console.cloud.tencent.com/hunyuan/api-key"},
+    {"id": "minimax", "name": "MiniMax",
+     "base_url": "https://api.minimax.chat/v1",
+     "models": ["MiniMax-M3.1-Flash", "MiniMax-M3"],
+     "key_url": "https://platform.minimaxi.com/user-center/basic-information/interface-key"},
+    {"id": "stepfun", "name": "阶跃星辰 StepFun",
+     "base_url": "https://api.stepfun.com/v1",
+     "models": ["step-5-preview", "step-2-16k"],
+     "key_url": "https://platform.stepfun.com/interface-key"},
+    {"id": "qianfan", "name": "百度千帆（文心）",
+     "base_url": "https://qianfan.baidubce.com/v2",
+     "models": ["ernie-4.5-turbo-128k"],
+     "key_url": "https://console.bce.baidu.com/iam/#/iam/apikey/list"},
+    {"id": "openrouter", "name": "OpenRouter（聚合）",
+     "base_url": "https://openrouter.ai/api/v1",
+     "models": ["deepseek/deepseek-chat", "openai/gpt-4o-mini"],
+     "key_url": "https://openrouter.ai/keys"},
+    {"id": "openai", "name": "OpenAI",
+     "base_url": "https://api.openai.com/v1",
+     "models": ["gpt-4o-mini", "gpt-4.1-mini"],
+     "key_url": "https://platform.openai.com/api-keys"},
+    {"id": "gemini", "name": "Google Gemini",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "models": ["gemini-2.5-flash"],
+     "key_url": "https://aistudio.google.com/apikey"},
+    {"id": "custom", "name": "自定义（OpenAI 兼容）",
+     "base_url": "", "models": [], "key_url": ""},
+]
+DEFAULT_PROVIDER = "deepseek"
+
+# ---------------------------------------------------------------- 思考模式
+# 同一个「深度思考」开关，各家参数名不一样，这里统一翻译：
+#   DeepSeek : thinking.type + reasoning_effort
+#   通义千问 : enable_thinking
+#   GLM/豆包/Kimi : thinking.type (+ reasoning_effort)
+#   Gemini   : thinking_config.thinking_budget
+#   OpenRouter : reasoning.effort / reasoning.enabled
+#   其余 OpenAI 兼容 : reasoning_effort
+# 服务商若报「未知参数」，solve_worksheet 会自动去掉这些参数重试一次。
+THINKING_MODES = [
+    ("off", "关闭（最快）"),
+    ("auto", "自动（服务商默认）"),
+    ("high", "深度思考（更准，慢）"),
+]
+DEFAULT_THINKING = "auto"
+THINKING_LABELS = dict(THINKING_MODES)
+
+
+def thinking_body(provider, level):
+    """把统一的思考档位翻译成该服务商的请求体参数（auto 返回空）。"""
+    level = str(level or DEFAULT_THINKING).strip().lower()
+    if level not in ("off", "auto", "high"):
+        level = DEFAULT_THINKING
+    if level == "auto":
+        return {}
+    on = level == "high"
+    if provider == "deepseek":
+        body = {"thinking": {"type": "enabled" if on else "disabled"}}
+        if on:
+            body["reasoning_effort"] = "high"
+        return body
+    if provider == "qwen":
+        return {"enable_thinking": on}
+    if provider in ("glm", "doubao", "kimi"):
+        body = {"thinking": {"type": "enabled" if on else "disabled"}}
+        if on:
+            body["reasoning_effort"] = "high"
+        return body
+    if provider == "gemini":
+        return {"thinking_config": {"thinking_budget": 8192 if on else 0}}
+    if provider == "openrouter":
+        return ({"reasoning": {"effort": "high"}} if on
+                else {"reasoning": {"enabled": False}})
+    return {"reasoning_effort": "high" if on else "low"}
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 打包版优先读 exe 同目录的 llm.json（用户看得见、可改）；源码版读 pdf-layer/llm.json
 CONFIG_FILES = tuple(
@@ -77,7 +187,7 @@ def _file_cfg():
     for path in CONFIG_FILES:
         try:
             if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
+                with open(path, encoding="utf-8-sig") as f:
                     obj = json.load(f)
                 if isinstance(obj, dict):
                     return obj
@@ -122,12 +232,48 @@ def normalize_base_url(url):
     return u
 
 
+def provider_list():
+    """给界面用的服务商列表（拷贝，防止调用方改到常量）。"""
+    return [dict(p) for p in PROVIDERS]
+
+
+def provider_by_id(pid):
+    for p in PROVIDERS:
+        if p["id"] == str(pid or "").strip():
+            return dict(p)
+    return None
+
+
+def provider_for_base(base_url):
+    """按 base_url 反查服务商（兼容手写 llm.json、没有 provider 字段的老配置）。"""
+    b = normalize_base_url(base_url)
+    if not b:
+        return None
+    for p in PROVIDERS:
+        if p["id"] == "custom" or not p.get("base_url"):
+            continue
+        if normalize_base_url(p["base_url"]) == b:
+            return dict(p)
+    return None
+
+
+def provider_id_for(base_url):
+    p = provider_for_base(base_url)
+    return p["id"] if p else "custom"
+
+
+def provider_name(pid):
+    p = provider_by_id(pid)
+    return p["name"] if p else "自定义（OpenAI 兼容）"
+
+
 def save_config(base_url, api_key, model, path=None,
-                timeout=None, max_tokens=None):
+                timeout=None, max_tokens=None, provider=None,
+                thinking=None):
     """把 AI 配置写到 llm.json（打包版写在 exe 同目录），返回路径。
 
-    timeout / max_tokens 只在显式传入时写入；不传则保留目标文件里原值
-    （这样老版本界面保存时不会把用户手改的等待上限抹掉）。
+    timeout / max_tokens / thinking 只在显式传入时写入；不传则保留目标
+    文件里原值（这样老版本界面保存时不会把用户手改的设置抹掉）。
     """
     if path is None:
         for cand in CONFIG_FILES:
@@ -139,7 +285,7 @@ def save_config(base_url, api_key, model, path=None,
     old = {}
     try:
         if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 obj = json.load(f)
             if isinstance(obj, dict):
                 old = obj
@@ -147,9 +293,27 @@ def save_config(base_url, api_key, model, path=None,
         old = {}
     if not old:
         old = _file_cfg()
-    data = {"base_url": normalize_base_url(base_url),
+    pid = str(provider or "").strip()
+    preset = provider_by_id(pid) if pid else None
+    base = normalize_base_url(base_url)
+    model_clean = (model or "").strip()
+    if not base and preset and preset["id"] != "custom":
+        # 只选了服务商、没填地址：用预设地址兜底
+        base = normalize_base_url(preset["base_url"])
+    if not model_clean and preset and preset.get("models"):
+        model_clean = preset["models"][0]
+    data = {"provider": (preset["id"] if preset else provider_id_for(base)),
+            "base_url": base,
             "api_key": (api_key or "").strip(),
-            "model": (model or "").strip()}
+            "model": model_clean}
+    if thinking is not None:
+        lvl = str(thinking).strip().lower()
+        data["thinking"] = lvl if lvl in ("off", "auto", "high") \
+            else DEFAULT_THINKING
+    elif str(old.get("thinking") or "").strip():
+        data["thinking"] = str(old.get("thinking")).strip().lower()
+    else:
+        data["thinking"] = DEFAULT_THINKING
     if timeout is None and old.get("timeout") is not None:
         data["timeout"] = old.get("timeout")
     if max_tokens is None and old.get("max_tokens") is not None:
@@ -169,29 +333,45 @@ def save_config(base_url, api_key, model, path=None,
     return path
 
 
-def _is_local(base_url):
-    host = urllib.parse.urlsplit(base_url).hostname or ""
-    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
-
-
 def config():
-    """读取配置：环境变量 > llm.json > 默认值。"""
+    """读取配置：环境变量 > llm.json（含服务商预设）> 默认值。
+
+    老配置只有 base_url 没有 provider 时，按 base_url 反查服务商；
+    只写了 provider、没写 base_url/model 时，用该服务商的预设兜底。
+    """
     fc = _file_cfg()
-    base = normalize_base_url(
-        _env("HANDWRITE_LLM_BASE_URL") or _env("OPENAI_BASE_URL")
-        or str(fc.get("base_url") or "") or DEFAULT_BASE_URL)
+    preset = provider_by_id(str(fc.get("provider") or ""))
+    if preset is None:
+        preset = provider_for_base(str(fc.get("base_url") or ""))
+    env_base = _env("HANDWRITE_LLM_BASE_URL") or _env("OPENAI_BASE_URL")
+    env_model = _env("HANDWRITE_LLM_MODEL") or _env("OPENAI_MODEL")
+    base_raw = (env_base or str(fc.get("base_url") or "")
+                or (preset or {}).get("base_url") or DEFAULT_BASE_URL)
+    model_raw = (env_model or str(fc.get("model") or "")
+                 or ((preset or {}).get("models") or [""])[0] or DEFAULT_MODEL)
+    base = normalize_base_url(base_raw)
     key = (_env("HANDWRITE_LLM_API_KEY") or _env("OPENAI_API_KEY")
            or _env("DEEPSEEK_API_KEY") or str(fc.get("api_key") or ""))
-    model = (_env("HANDWRITE_LLM_MODEL") or _env("OPENAI_MODEL")
-             or str(fc.get("model") or "") or DEFAULT_MODEL)
     timeout = _number("HANDWRITE_LLM_TIMEOUT", fc, "timeout",
                       DEFAULT_TIMEOUT, float)
     max_tokens = _number("HANDWRITE_LLM_MAX_TOKENS", fc, "max_tokens",
                          DEFAULT_MAX_TOKENS, int)
+    pid = provider_id_for(base)
+    think_raw = (_env("HANDWRITE_LLM_THINKING")
+                 or str(fc.get("thinking") or "")).strip().lower()
+    think_alias = {"1": "high", "true": "high", "on": "high", "yes": "high",
+                   "max": "high", "deep": "high",
+                   "0": "off", "false": "off", "no": "off", "none": "off",
+                   "auto": "auto", "high": "high", "off": "off"}
+    thinking = think_alias.get(think_raw, DEFAULT_THINKING)
     return {
         "base_url": base.rstrip("/"),
         "api_key": key,
-        "model": model,
+        "model": (model_raw or DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+        "provider": pid,
+        "provider_name": provider_name(pid),
+        "thinking": thinking,
+        "thinking_label": THINKING_LABELS.get(thinking, thinking),
         "timeout": max(5.0, min(1800.0, timeout)),
         "max_tokens": max(256, min(32768, max_tokens)),
         "vision": _env("HANDWRITE_LLM_VISION", "1") not in
@@ -201,7 +381,7 @@ def config():
 
 def available():
     c = config()
-    return bool(c["base_url"] and (c["api_key"] or _is_local(c["base_url"])))
+    return bool(c["base_url"] and c["api_key"])
 
 
 def public_config():
@@ -210,14 +390,16 @@ def public_config():
     key = c["api_key"]
     masked = (key[:4] + "…" + key[-4:]) if len(key) > 8 else ("***" if key else "")
     return {"base_url": c["base_url"], "model": c["model"],
-            "configured": bool(c["base_url"]
-                               and (key or _is_local(c["base_url"]))),
-            "api_key": masked, "local": _is_local(c["base_url"]),
+            "provider": c["provider"], "provider_name": c["provider_name"],
+            "thinking": c["thinking"], "thinking_label": c["thinking_label"],
+            "configured": bool(c["base_url"] and key),
+            "api_key": masked,
             "vision": c["vision"],
             "timeout": c["timeout"], "max_tokens": c["max_tokens"],
             "env": ["HANDWRITE_LLM_BASE_URL", "HANDWRITE_LLM_API_KEY",
                     "HANDWRITE_LLM_MODEL", "HANDWRITE_LLM_VISION",
-                    "HANDWRITE_LLM_TIMEOUT", "HANDWRITE_LLM_MAX_TOKENS"],
+                    "HANDWRITE_LLM_TIMEOUT", "HANDWRITE_LLM_MAX_TOKENS",
+                    "HANDWRITE_LLM_THINKING"],
             "config_files": list(CONFIG_FILES)}
 
 
@@ -243,6 +425,13 @@ def _error_hint(code, body):
     if "missingsessionid" in low or "x-opencode-session" in low:
         return ("该网关要求 x-opencode-session 会话头。"
                 "OpenCode Go 接口需用内置会话 ID 的客户端调用")
+    if code == 400 and "model" in low and (
+            "not found" in low or "not exist" in low or "invalid" in low
+            or "不存在" in low or "无权限" in low or "not available" in low):
+        return ("模型名不对或这个账号没开通它：在「AI 设置」里点"
+                "「获取模型」选一个可用模型")
+    if code == 402:
+        return "账户余额/额度不足，去服务商控制台充值或换一个 Key"
     if code == 404:
         return ("404 多为 BASE_URL 重复拼了 /chat/completions："
                 "只填到 /v1 即可，程序会自动补 /chat/completions")
@@ -271,6 +460,78 @@ def _post_json(url, payload, headers, timeout):
     except urllib.error.URLError as e:
         raise LlmError("连不上模型接口：%s" % e.reason, code=502,
                        hint="检查网络 / BASE_URL / 代理设置")
+
+
+def _get_json(url, headers, timeout):
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:500]
+        raise LlmError("接口返回 HTTP %s：%s" % (e.code, body),
+                       code=502 if e.code >= 500 else 400,
+                       hint=_error_hint(e.code, body))
+    except (socket.timeout, TimeoutError):
+        raise LlmError("请求超时（%.0f 秒）" % timeout, code=504,
+                       hint="网络慢或需要代理，稍后重试")
+    except urllib.error.URLError as e:
+        raise LlmError("连不上接口：%s" % e.reason, code=502,
+                       hint="检查网络 / 代理设置")
+
+
+def list_models(base_url=None, api_key=None, timeout=20):
+    """拉取该服务商的模型列表（GET /models），供界面下拉选择。
+
+    需要地址和 Key；Key 无效会抛 LlmError（带原因）。
+    """
+    c = config()
+    base = normalize_base_url(base_url if base_url is not None else c["base_url"])
+    key = (api_key if api_key is not None else c["api_key"]).strip()
+    if not base:
+        raise LlmError("还没有接口地址", code=400,
+                       hint="先在「AI 设置」里选服务商")
+    if not key:
+        raise LlmError("还没有填 API Key", code=400,
+                       hint="先填 Key，再点「获取模型」")
+    data = _get_json(base + "/models", _headers(key, base), timeout)
+    items = data.get("data") if isinstance(data, dict) else data
+    ids = []
+    for it in items or []:
+        if isinstance(it, dict):
+            mid = it.get("id") or it.get("name")
+        else:
+            mid = it
+        if mid:
+            ids.append(str(mid))
+    if not ids:
+        raise LlmError("模型列表是空的：%s" % str(data)[:200], code=502,
+                       hint="该服务商可能不提供 /models；直接手填模型名即可")
+    return sorted(set(ids))
+
+
+def test_connection(base_url=None, api_key=None, model=None, timeout=30):
+    """用最小请求验证「地址 + Key + 模型」是否真的能用。"""
+    c = config()
+    base = normalize_base_url(base_url if base_url is not None else c["base_url"])
+    key = (api_key if api_key is not None else c["api_key"]).strip()
+    mdl = (model if model is not None else c["model"]).strip() or c["model"]
+    if not base:
+        raise LlmError("还没有接口地址", code=400, hint="先选服务商或填地址")
+    if not key:
+        raise LlmError("还没有填 API Key", code=400, hint="先填 API Key")
+    payload = {"model": mdl,
+               "messages": [{"role": "user", "content": "只回复两个字：在线"}],
+               "max_tokens": 16, "temperature": 0}
+    t0 = time.perf_counter()
+    resp = _post_json(base + "/chat/completions", payload,
+                      _headers(key, base), timeout)
+    try:
+        reply = resp["choices"][0]["message"]["content"] or ""
+    except Exception:
+        raise LlmError("接口返回结构异常：%s" % str(resp)[:200], code=502)
+    return {"ok": True, "model": mdl, "reply": reply.strip()[:40],
+            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000))}
 
 
 def _crops_from_spec(spec, limit=8):
@@ -335,38 +596,66 @@ def _extract_answers(text):
 def solve_worksheet(spec, prompt, vision=None, model=None):
     """调模型给整份作业出答案，返回 {"answers": {...}, "meta": {...}}。"""
     c = config()
-    if not c["api_key"] and not _is_local(c["base_url"]):
-        raise LlmError("没有配置模型 API Key（HANDWRITE_LLM_API_KEY / "
-                       "OPENAI_API_KEY / DEEPSEEK_API_KEY 任一，或 "
-                       "pdf-layer/llm.json）", code=400,
-                       hint="例如：$env:HANDWRITE_LLM_API_KEY=\"sk-...\"；"
-                            "或 base_url 指向本地 Ollama（无需 key）")
+    if not c["api_key"]:
+        raise LlmError("还没有配置模型的 API Key", code=400,
+                       hint="打开「AI 设置」，选一个服务商（如 DeepSeek），"
+                            "把 API Key 粘进去保存即可")
     use_vision = c["vision"] if vision is None else bool(vision)
     use_model = model or c["model"]
     url = c["base_url"] + "/chat/completions"
+    thinking = c.get("thinking") or DEFAULT_THINKING
+    extra = thinking_body(c["provider"], thinking)
     payload = {
         "model": use_model,
         "messages": _messages(prompt, spec, use_vision),
-        "temperature": 0.2,
         "max_tokens": c["max_tokens"],
         "response_format": {"type": "json_object"},
     }
+    # 思考模式下 temperature 常被模型拒绝（部分只允许默认值），干脆不传
+    if thinking == "off":
+        payload["temperature"] = 0.2
+    payload.update(extra)
+    thinking_sent = bool(extra)
+
     headers = _headers(c["api_key"], c["base_url"])
     t0 = time.perf_counter()
-    try:
-        resp = _post_json(url, payload, headers, c["timeout"])
-    except LlmError as e:
-        msg = str(e).lower()
-        if "response_format" in msg or "json_object" in msg:
-            # 部分兼容服务不支持 response_format，去掉重试一次
-            payload.pop("response_format", None)
+    last_err = None
+    for _attempt in range(4):
+        try:
             resp = _post_json(url, payload, headers, c["timeout"])
-        elif "max_tokens" in msg and c["max_tokens"] > 1024:
-            # 个别模型上限更低：对半降一次再试，避免直接失败
-            payload["max_tokens"] = max(1024, c["max_tokens"] // 2)
-            resp = _post_json(url, payload, headers, c["timeout"])
-        else:
-            raise
+            break
+        except LlmError as e:
+            last_err = e
+            msg = str(e).lower()
+            changed = False
+            # 服务商不认思考参数：去掉重试（保持其余设置不变）
+            if thinking_sent and any(k in msg for k in (
+                    "thinking", "reasoning", "enable_thinking",
+                    "thinking_config", "unknown", "unsupported",
+                    "unexpected", "invalid", "extra")):
+                for k in ("thinking", "enable_thinking", "reasoning",
+                          "reasoning_effort", "thinking_config"):
+                    payload.pop(k, None)
+                thinking_sent = False
+                changed = True
+            elif "response_format" in payload and (
+                    "response_format" in msg or "json_object" in msg):
+                # 部分兼容服务不支持 response_format，去掉重试
+                payload.pop("response_format", None)
+                changed = True
+            elif "temperature" in payload and "temperature" in msg:
+                payload.pop("temperature", None)
+                changed = True
+            elif ("max_tokens" in msg
+                  and int(payload.get("max_tokens") or 0) > 1024):
+                # 个别模型上限更低：对半降一次再试，避免直接失败
+                payload["max_tokens"] = max(
+                    1024, int(payload["max_tokens"]) // 2)
+                changed = True
+            if not changed:
+                raise
+    else:
+        raise last_err
     try:
         choice = resp["choices"][0]
         text = choice["message"]["content"]
@@ -380,7 +669,8 @@ def solve_worksheet(spec, prompt, vision=None, model=None):
                                          or c["max_tokens"]),
             code=502,
             hint="把「AI 设置」里的最大输出 tokens 调大（或环境变量 "
-                 "HANDWRITE_LLM_MAX_TOKENS），也可以先用 --page 分页、"
+                 "HANDWRITE_LLM_MAX_TOKENS）；开了「深度思考」时思考过程也占 "
+                 "tokens，可以调得更大或改回「自动」；也可以先用 --page 分页、"
                  "减少一次作答的题量")
     answers = _extract_answers(text)
     usage = resp.get("usage") or {}
@@ -395,6 +685,8 @@ def solve_worksheet(spec, prompt, vision=None, model=None):
             "vision": use_vision,
             "raw_chars": len(text or ""),
             "finish_reason": finish,
+            "thinking": thinking,
+            "thinking_applied": thinking_sent,
             "timeout_s": c["timeout"],
             "max_tokens": int(payload.get("max_tokens") or c["max_tokens"]),
         },
