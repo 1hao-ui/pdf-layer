@@ -500,6 +500,7 @@ def _cache_reset():
     _params_cache.clear()
     _ink_h_cache.clear()
     _pen_cache.clear()
+    _ink_ext_cache.clear()
 
 
 def load():
@@ -611,6 +612,47 @@ def pen_width_at(path, px, chars=None):
             vals.append(float(np.median(ridge)) * 2.0)
     val = float(np.median(vals)) if vals else None
     _pen_cache[key] = val
+    return val
+
+
+_ink_ext_cache = {}
+
+
+def font_ink_extent(path):
+    """字体所有字形相对基线的墨迹范围（em）：(最高, 最低)。
+
+    为什么需要：字库自带的 ascender/descender 不一定包得住自己的字形。
+    自建库（fontlib.builder）把 ascender 写死 800，但写大的字（并/我/即）
+    能到 1.1 em，渲染时行的上半截会被行框裁掉——用户看到的就是「有的字
+    缺上半截」。这里直接量轮廓，交给排版层兜底。
+    """
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        key = (os.path.abspath(path), os.stat(path).st_mtime_ns)
+    except OSError:
+        return None
+    if key in _ink_ext_cache:
+        return _ink_ext_cache[key]
+    val = None
+    try:
+        from fontTools.ttLib import TTFont
+        f = TTFont(path)
+        upm = float(f["head"].unitsPerEm or 1000)
+        glyf = f["glyf"]
+        top = 0.0
+        bottom = 0.0
+        for _cp, gname in (f.getBestCmap() or {}).items():
+            gl = glyf[gname]
+            if gl.numberOfContours == 0:
+                continue
+            gl.recalcBounds(glyf)
+            top = max(top, gl.yMax / upm)
+            bottom = min(bottom, gl.yMin / upm)
+        val = (top, bottom)
+    except Exception:
+        val = None
+    _ink_ext_cache[key] = val
     return val
 
 

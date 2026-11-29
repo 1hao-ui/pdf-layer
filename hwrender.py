@@ -53,6 +53,10 @@ NO_LINE_END = "（《「『“‘([{"
 # 句号后就算插了 '\n' 也会被拼回同一行。这个字符只在作答排版链路里出现，
 # 手写生成器里用户自己拖框排的文本不受影响。
 HARD_BREAK = "\u2028"
+# 「句末软断点」：一句话/一个算式写完的位置。排版时**优先**在这里断行，
+# 但上一行还很空（<~70%）时允许下一句接着写，避免一句话只占半行、
+# 后面一大片留白（用户反馈「句子突然中间断开、大片留白」）。
+SOFT_BREAK = "\u2029"
 _TILE_PAD = 6                   # 单字贴图四周的透明内边距（px），排版时不能算进字距
 _JITTER_INFLATE = 0.02          # 逐字扰动（缩放/位移/防重叠右推）平均把行宽撑大的比例
 _LINE_HEIGHT_RATIO = 1.85
@@ -136,7 +140,42 @@ _PHRASES = (
     "串联", "并联", "混联", "负载", "电源", "电路", "如图", "所示", "已知",
     "试求", "求", "解", "因此", "所以", "因为", "由于", "可得", "代入",
     "整理得", "即", "故", "则", "当", "若", "设", "令",
+    # ---- 2026-11-29 扩充（用户反馈「拆词严重」）----
+    "看进去", "进去", "出来", "起来", "下去", "上来", "过来", "回去",
+    "进来", "开来", "得到", "可以", "可知", "解得", "化简", "整理",
+    "电流源", "电压源", "受控源", "独立源", "储能元件", "时间常数",
+    "等效电阻", "等效电路", "开路电压", "短路电流", "置零", "断路", "短路",
+    "开路", "相量", "相量和", "中性线电流", "中线", "节点", "支路", "网孔",
+    "回路", "内阻", "额定", "功率", "因数", "谐振", "暂态", "稳态",
+    "放电", "充电", "感抗", "容抗", "导纳", "角频率", "相位差", "瞬时",
+    "电压表", "电流表", "分压", "分流", "欧姆", "瓦特", "积分", "微分",
+    "导数", "函数", "曲线", "坐标", "投影", "分量", "方向", "大小", "等于",
+    "大于", "小于", "约等于", "同时", "此时", "然后", "最后", "首先",
+    "其次", "注意", "根据", "按照", "表示", "计算", "结果", "答案", "方法",
+    "步骤", "如果", "但是", "而且", "或者", "于是", "并且", "以及",
 )
+
+
+def _build_cut_table(phrases):
+    """phrase 的每个切点 -> {右半段: [左半段, ...]}，查表 O(8) 次。"""
+    table = {}
+    for ph in phrases:
+        for cut in range(1, len(ph)):
+            table.setdefault(ph[cut:], []).append(ph[:cut])
+    return table
+
+
+_CUT_TABLE = _build_cut_table(_PHRASES)
+
+
+def _split_word_len(left, right):
+    """断裂处在 left|right 之间时，被切断的最长词长（0 = 没切断）。"""
+    best = 0
+    for k in range(1, min(len(right), 8) + 1):
+        for ls in _CUT_TABLE.get(right[:k], ()):
+            if left.endswith(ls):
+                best = max(best, len(ls) + k)
+    return best
 _SYM_CP = set(ord(c) for c in "Ωφω√≈∠²³·×−°θΔΣπ±≤≥≠∞→∘⌀")
 
 # ---- 汉字识别 / 基准字高 ----
@@ -626,15 +665,13 @@ class Hand:
     def wrap(self, text, width_pt):
         """按「行尾参差最小」做换行（动态规划），而不是贪心塞满。
 
-        贪心换行的毛病：遇到放不下的长 token（尤其公式）就整段提前断，
-        行尾留下大片空白，还容易挤出只有两三个字的孤行——看起来很不自然。
-        这里改为最小化「每行右侧空白量的平方和」，行宽自然趋于均匀，
-        同时保留中文行首/行尾禁则。
-
-        HARD_BREAK 例外：那是上游（worksheet）标好的「语义硬换行」——
-        写完一句话、算完一步式子就必须另起一行。这类断点不再参与列宽
-        优化，段与段之间也**不插空行**（空一行反而不像手写作业）。
-        一个硬断行段内部仍照常按列宽做最优换行，长句子照样能折行。
+        两种断点（2026-11-29 起区分）：
+          · **HARD_BREAK**：AI 自己换的行（一步一行）——必须另起一行；
+          · **SOFT_BREAK**：句末/算式算完的位置——**优先**在这里断，但上一行
+            还空着时允许下一句接着写。以前句末一律硬断，短句子句句独占一行，
+            页面上到处是半行留白；现在长句会接着上一行写，只在快写满时才断。
+        同一段（硬断行块）内所有句子一起做 DP，按「行尾空白² + 句中断行罚
+        －句末断行奖」挑最优切法。
         """
         px = self.size_pt * SCALE
         font = _ttf(self.font_path, int(round(px)))
@@ -642,18 +679,91 @@ class Hand:
         # 否则渲染出来会越过列宽（旧版就是因此每行右侧被裁掉约三成）。
         max_px = width_pt * SCALE / (1.0 + _JITTER_INFLATE * self.jitter)
         lines = []
-        chunks = text.split(HARD_BREAK) if HARD_BREAK in text else (text,)
-        for chunk in chunks:
+        for chunk in (text.split(HARD_BREAK) if HARD_BREAK in text else (text,)):
             if not chunk.strip():
                 continue
             for para in _paragraphs(chunk):
                 if not para.strip():
                     lines.append("")
                     continue
-                lines.extend(self._wrap_para(_tokenize(para), font, px, max_px))
+                tokens, soft = [], set()
+                for piece in para.split(SOFT_BREAK):
+                    if not piece.strip():
+                        continue
+                    toks = _tokenize(piece)
+                    # 超宽原子（长 $...$ 公式、长数字串）先拆开，否则 DP 只能
+                    # 把它整行放下 → 块比列宽还宽 → 末尾几个字写到纸外。
+                    toks = self._explode_wide_tokens(toks, font, px, max_px)
+                    tokens.extend(toks)
+                    if tokens:
+                        soft.add(len(tokens))     # 这一句结束处 = 优先断点
+                if tokens:
+                    lines.extend(self._wrap_para(tokens, font, px, max_px, soft))
         return lines
 
-    def _wrap_para(self, tokens, font, px, max_px):
+    def _explode_wide_tokens(self, tokens, font, px, max_px):
+        """把「一个原子就比列宽还宽」的 token 拆成能放下的几段。
+
+        以前 `_wrap_para` 对这种情况是「允许大幅超出列宽」，`render_block`
+        再把画布加宽去兜——整块就比答题区宽，排版时从左边起画，末尾直接写到
+        纸外（用户反馈「有一句太长到屏幕外」）。这里在换行前就拆掉：
+        公式只在顶层 `= , + -` 等分隔处断（不切进 {}、不切断 \\command），
+        普通文本按字符断。
+        """
+        out = []
+        for tk in tokens:
+            if len(tk) <= 1 or self._token_width(tk, font, px) <= max_px:
+                out.append(tk)
+                continue
+            out.extend(self._split_wide_token(tk, font, px, max_px))
+        return out
+
+    def _split_wide_token(self, tk, font, px, max_px):
+        """单个超宽 token → 若干段（每段尽量 ≤ max_px）。"""
+        if not _is_formula(tk):
+            # 普通文本（长数字串/长英文串）：按字符贪心切
+            parts, cur = [], ""
+            for ch in tk:
+                if cur and self._text_width(cur + ch, px) > max_px:
+                    parts.append(cur)
+                    cur = ch
+                else:
+                    cur += ch
+            if cur:
+                parts.append(cur)
+            return parts
+        disp = _is_display_formula(tk)
+        body = tk[2:-2] if disp else tk[1:-1]
+        opener, closer = ("$$", "$$") if disp else ("$", "$")
+        pieces, cur = [], ""
+        for atom in _tex_atoms(body):
+            trial = cur + atom
+            cut = False
+            if cur and atom[0] not in "^_)]}":
+                try:
+                    cut = (self._token_width(opener + trial + closer, font,
+                                             px) > max_px)
+                except Exception:
+                    cut = False          # 量不出来就别断（断了也是非法公式）
+            if cut:
+                pieces.append(cur)
+                cur = atom
+            else:
+                cur = trial
+        if cur:
+            pieces.append(cur)
+        out = []
+        for p in pieces:
+            if not p.strip():
+                continue
+            try:                          # 断出来的每一段都得能渲染
+                self._token_width(opener + p + closer, font, px)
+            except Exception:
+                return [tk]
+            out.append(opener + p + closer)
+        return out or [tk]
+
+    def _wrap_para(self, tokens, font, px, max_px, soft=None):
         """单段落的最优换行：cost = Σ(行尾空白)² + 拆词惩罚，末行空白按 0.25 权重。
 
         为什么要加拆词惩罚：只优化「行宽均匀」会排出很机械的结果——为了填满行，
@@ -663,6 +773,7 @@ class Hand:
         n = len(tokens)
         if not n:
             return []
+        soft = soft or set()
         widths = [self._token_width(tk, font, px) for tk in tokens]
 
         # 允许在 i 前断行的条件：不是行首禁则字符，且 i-1 不是行尾禁则字符
@@ -677,35 +788,46 @@ class Hand:
                 return False
             return True
 
-        # 拆词惩罚：若在 j 处断行会切断一个「词」，加一笔代价。
-        # 力度要克制：罚太重会让所有行都不敢填满、右侧留一大片白
-        # （用户反馈「右边留白太多，不要都挤到左边」）。
-        # 取 max_px² 的 0.04–0.12 量级：能压住「三角形|联结」这种明显拆词，
-        # 又不会为了躲拆词把每行都砍到 80% 以下。
-        def break_penalty(j, slack_ratio=0.0):
-            """拆词惩罚：只在「行已经比较满」时才生效。
+        def split_word_len(j):
+            """在 j 处断行会切断的词长（0 = 没切断）。"""
+            return _split_word_len("".join(tokens[max(0, j - 8):j]),
+                                   "".join(tokens[j:j + 8]))
 
-            早先是无条件惩罚，结果为了不拆词，行写到 85% 就停手，
-            右侧留一大片白（实测区域 575pt 时块宽只有 489pt，空 86pt）。
-            现在加条件：行填充率 < 85% 时不罚——宁可拆一个词也要把行写满；
-            行已经够满（≥85%）时才避免拆词，保留「哪怕挤一点也不拆」的手感。
-            """
+        def break_penalty(j, slack_ratio=0.0):
+            """拆词惩罚：行越满越重，行很空时不罚（宁可拆词也要填满）。"""
             if j <= 0 or j >= n:
                 return 0.0
-            if slack_ratio > 0.15:          # 行还空着，优先填满
+            if slack_ratio > 0.30:
                 return 0.0
-            left = "".join(tokens[max(0, j - 6):j])
-            right = "".join(tokens[j:j + 6])
-            for ph in _PHRASES:
-                for cut in range(1, len(ph)):
-                    if left.endswith(ph[:cut]) and right.startswith(ph[cut:]):
-                        return max_px * max_px * (0.02 + 0.017 * len(ph))
+            ln = split_word_len(j)
+            if not ln:
+                return 0.0
+            fade = 1.0 - max(0.0, slack_ratio) / 0.30
+            return (max_px * max_px * (0.02 + 0.015 * ln)
+                    * (0.35 + 0.65 * fade))
+
+        # 标点后是天然断点：在这里断行给一点奖励，行就不会为了多塞几个字
+        # 硬把一个词劈开（用户反馈「句子突然中间断开」的多半是这种）。
+        _GOOD_BREAK = "，。；：、！？,;:!?"
+        _GOOD_TAIL = "）)】」』”’"
+
+        def break_bonus(j):
+            if j <= 0 or j >= n:
+                return 0.0
+            prev = tokens[j - 1]
+            if not prev:
+                return 0.0
+            if prev[-1] in _GOOD_BREAK:
+                return max_px * max_px * 0.012
+            if prev[-1] in _GOOD_TAIL:
+                return max_px * max_px * 0.008
             return 0.0
 
         INF = float("inf")
         best = [INF] * (n + 1)
         back = [0] * (n + 1)
         best[0] = 0.0
+        over_allow = max_px * 0.03          # 允许的轻微超出（刚好差一点的长句）
         for i in range(1, n + 1):
             w = 0.0
             for j in range(i - 1, -1, -1):
@@ -717,14 +839,32 @@ class Hand:
                 if best[j] == INF:
                     continue
                 slack = max_px - w
-                # 超宽行重罚（但允许标点悬挂造成的轻微超出）
-                if slack < 0:
-                    cost = (slack * 6.0) ** 2 + 1e6
+                if slack < -over_allow:
+                    # 只有「这一行就是一个不可拆的原子（公式）」时才允许大幅超出
+                    if i - j > 1:
+                        continue
+                    cost = max_px * max_px * 2.0
+                elif slack < 0:
+                    ratio = (-slack) / max(1.0, over_allow)
+                    cost = ratio * ratio * max_px * max_px * 0.6
                 else:
-                    weight = 0.25 if i == n else 1.0   # 末行不追求填满
+                    # 末行略降权：真人写完一句就停，不会为了填满而硬拉长
+                    weight = 0.35 if i == n else 1.0
                     cost = weight * slack * slack
-                # 拆词惩罚：行接近满时避免拆词；行太空则优先填满
+                # 句末断点：优先；句中断行：小罚（只在接近满行时才起作用）
+                if i < n and j > 0:
+                    if j in soft:
+                        cost -= max_px * max_px * 0.035
+                    else:
+                        cost += max_px * max_px * 0.006
+                # 孤行：末行只剩一两个字，宁可从前一行挪一点过来
+                if i == n and j > 0 and (n - j) <= 2:
+                    cost += max_px * max_px * 0.20
+                # 末行太空（<30%）也不行：那是「一句还没写完就断掉」
+                if i == n and j > 0 and w < max_px * 0.30:
+                    cost += max_px * max_px * 0.15
                 cost += break_penalty(j, (slack / max_px) if max_px else 0.0)
+                cost -= break_bonus(j)
                 total = best[j] + cost
                 if total < best[i]:
                     best[i] = total
@@ -818,6 +958,17 @@ class Hand:
     def _line_box(self, line, font, px):
         """返回一行所需的 (宽, 基线以上, 基线以下)，公式会撑高行框。"""
         asc, desc = font.getmetrics()
+        # 字库自带的 ascender 不一定包得住字形（自建库常把 ascender 写死 800，
+        # 而写大的字能到 1.1 em）——不兜底的话行的上半截会被画布裁掉，
+        # 用户看到的就是「有的字缺上半截」。这里用字体轮廓的真实范围兜底。
+        try:
+            sc = fontcal.params_for(self.font_path).get("size_scale", 1.0) or 1.0
+            ext = fontcal.font_ink_extent(self.font_path)
+            if ext:
+                asc = max(asc, (ext[0] + 0.02) * px * sc)
+                desc = max(desc, (-ext[1] + 0.02) * px * sc)
+        except Exception:
+            pass
         w = 0.0
         for kind, val in _atoms(line):
             if kind in ("f", "d"):
@@ -855,7 +1006,8 @@ class Hand:
         width_pt = width_pt or (PAGE_RIGHT_PT - PAGE_LEFT_PT)
         # 风格一致性护栏：多套字库覆盖不到正文时关掉循环，避免毛笔/硬笔混排
         # （硬换行标记只是排版控制符，不参与覆盖率统计，否则会误判成缺字）
-        self._check_style_consistency(text.replace(HARD_BREAK, ""))
+        self._check_style_consistency(
+            text.replace(HARD_BREAK, "").replace(SOFT_BREAK, ""))
         lines = self.wrap(text, width_pt)
         px = self.size_pt * SCALE
         font = _ttf(self.font_path, int(round(px)))
@@ -909,8 +1061,13 @@ class Hand:
             ink_top = bb[1] - base
             ink_bot = bb[3] - base
             need_w = max(need_w, bb[2])
-            # 估算只作下限：真实墨迹比估算更靠外时以真实为准
-            out.append((img, base, min(ink_top, -asc), max(ink_bot, desc)))
+            # 行距按**真实墨迹**算。asc 只是防裁的画布余量（自建库要留很高），
+            # 不能拿它去排行距，否则每行都会被撑开（实测 5 行多出 23pt）。
+            if bb[1] <= 1:                       # 顶到画布边：可能被裁，退回估算
+                ink_top = min(ink_top, -asc)
+            if bb[3] >= img.height - 1:          # 底边同理
+                ink_bot = max(ink_bot, desc)
+            out.append((img, base, ink_top, ink_bot))
         return out, need_w
 
     def _stack_lines(self, rendered, base_lh, W, px):
@@ -1313,6 +1470,59 @@ def _join_lines(lines):
         else:
             s += nxt
     return s
+
+
+def _skip_tex_group(body, i):
+    """body[i] == '{'：返回配对的 '}' 之后的下标（不配对就返回末尾）。"""
+    depth, j, n = 1, i + 1, len(body)
+    while j < n and depth:
+        if body[j] == "{":
+            depth += 1
+        elif body[j] == "}":
+            depth -= 1
+        j += 1
+    return j
+
+
+def _tex_atoms(body):
+    """把公式体拆成「不可再分的原子」：\\命令+它的参数、{整组}、上下标、单字符。
+
+    只在原子之间断行，就永远不会把 `\\frac{1}{2}` 从中间劈开，也不会切断
+    命令名——断出来的每段仍然是合法 LaTeX（`\\frac` 必须带着它的两个 {}）。
+    """
+    atoms, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            j = i + 1
+            while j < n and body[j].isalpha():
+                j += 1
+            if j == i + 1 and j < n:         # 转义符号，如 \\{ \\,
+                j += 1
+            k = j                            # 连带吃掉紧跟的 {..} 参数
+            while k < n and body[k] == "{":
+                k = _skip_tex_group(body, k)
+            atoms.append(body[i:k])
+            i = k
+        elif ch in "^_":                     # 上下标连它修饰的对象一起，避免 $^{2}$
+            k = i + 1
+            if k < n and body[k] == "{":
+                k = _skip_tex_group(body, k)
+            elif k < n:
+                k += 1
+            if atoms:
+                atoms[-1] += body[i:k]       # 粘到前一个原子上
+            else:
+                atoms.append(body[i:k])
+            i = k
+        elif ch == "{":
+            k = _skip_tex_group(body, i)
+            atoms.append(body[i:k])
+            i = k
+        else:
+            atoms.append(ch)
+            i += 1
+    return atoms
 
 
 def _tokenize(s):

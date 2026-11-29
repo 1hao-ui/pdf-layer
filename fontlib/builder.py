@@ -127,8 +127,25 @@ def _build_ttf(path, char_to_mask, family, ps_name, params, tweaks,
     fb.setupGlyphOrder(order)
     fb.setupCharacterMap(cmap)
     fb.setupGlyf(glyph_set)
+    # 按**真实字形范围**定 ascender/descender。
+    # 以前写死 800：写大的字（并 1.105 em、我 1.066 em）比 ascender 高，
+    # 渲染时行的上半截被裁掉，用户看到的是「有的字缺上半截」。
+    # 这里把 ascent 抬到最高字形（+24 单位余量），descent 同理。
+    y_min, y_max = 0, 0
+    glyf_table = fb.font["glyf"]
+    for gl in glyph_set.values():
+        if getattr(gl, "numberOfContours", 0) == 0:
+            continue
+        try:
+            gl.recalcBounds(glyf_table)
+        except Exception:
+            continue
+        y_min = min(y_min, int(getattr(gl, "yMin", 0)))
+        y_max = max(y_max, int(getattr(gl, "yMax", 0)))
+    ascent = max(ASCENT, y_max + 24)
+    descent = min(DESCENT, y_min - 24)
     fb.setupHorizontalMetrics({g: (UPM, 0) for g in order})
-    fb.setupHorizontalHeader(ascent=ASCENT, descent=DESCENT, lineGap=0)
+    fb.setupHorizontalHeader(ascent=ascent, descent=descent, lineGap=0)
     fb.setupNameTable({
         1: family, 2: "Regular", 3: "%s %s" % (family, ps_name),
         4: "%s %s" % (family, ps_name),
@@ -140,8 +157,8 @@ def _build_ttf(path, char_to_mask, family, ps_name, params, tweaks,
         11: "自建字库工作台（fontlib）",
         13: "Proprietary. Personal handwriting; all rights reserved.",
     })
-    fb.setupOS2(sTypoAscender=ASCENT, sTypoDescender=DESCENT,
-                usWinAscent=ASCENT, usWinDescent=-DESCENT, usWeightClass=400)
+    fb.setupOS2(sTypoAscender=ascent, sTypoDescender=descent,
+                usWinAscent=ascent, usWinDescent=-descent, usWeightClass=400)
     fb.setupPost()
     fb.setupMaxp()
     fb.save(path)

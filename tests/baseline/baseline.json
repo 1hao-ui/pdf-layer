@@ -17,23 +17,23 @@
     "adv_scale": 1.0
   },
   "text": {
-    "w": 303.75,
-    "h": 49.75,
+    "w": 323.5,
+    "h": 50.5,
     "size": [
-      1215,
-      199
+      1294,
+      202
     ],
     "mode": "RGBA",
-    "sha": "c2953e4a5967e8f2392d3715c6e993485fab69b84f5655b29a78b3f185c19d54"
+    "sha": "c2660ba6bc1ad28f0854cb8ed8d52218b5cf70168e4e9e2d857e2a9fac207881"
   },
   "formula": {
     "w": 341.25,
-    "h": 25.25,
+    "h": 23.5,
     "size": [
       1365,
-      101
+      94
     ],
     "mode": "RGBA",
-    "sha": "c6d09cd3378d89cfae85f9993e5b95b14d1c1ce1a195f3843fa80401e1010b55"
+    "sha": "567de9a2965db6641dd511a48c36a18d43eb9ecb0a8dad133c81e647f2dac19d"
   }
 }
