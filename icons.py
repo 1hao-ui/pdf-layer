@@ -16,7 +16,7 @@
 
 图标清单：write / style / out / render / pdf / png / image / plus / trash /
 up / down / sliders / refresh / check / ai / log / chat / save / open / dots /
-minus / fit / play / gear / sun。名字不认识时返回 None（调用方退回纯文字）。
+minus / fit / play / gear / sun / history。名字不认识时返回 None（调用方退回纯文字）。
 """
 from __future__ import annotations
 
@@ -222,6 +222,14 @@ def _log(p, fg, ac):
     p.line([(12.6, 15.0), (16.8, 15.0)], ac, 1.9)
 
 
+def _history(p, fg, ac):
+    """历史：时钟（外圈 + 时针/分针 + 中心点）。"""
+    p.circle(12.0, 12.4, 7.4, fg, 1.8)
+    p.line([(12.0, 12.4), (12.0, 7.8)], ac, 1.9)
+    p.line([(12.0, 12.4), (15.6, 14.2)], ac, 1.9)
+    p.circle(12.0, 12.4, 0.9, ac, 1.0, fill=ac)
+
+
 def _chat(p, fg, ac):
     """反馈：对话气泡 + 三个点。"""
     p.rrect((3.8, 4.8, 20.2, 16.2), fg, 1.8, 3.0)
@@ -299,6 +307,7 @@ ICONS = {
     "trash": _trash, "up": _up, "down": _down, "sliders": _sliders,
     "refresh": _refresh, "check": _check, "ai": _ai, "log": _log,
     "chat": _chat, "save": _save, "open": _open, "dots": _dots,
+    "history": _history,
     "minus": _minus, "fit": _fit, "play": _play, "gear": _gear,
     "sun": _sun, "left": _left, "right": _right, "scan": _scan,
     "palm": _palm,

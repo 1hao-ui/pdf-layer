@@ -1010,7 +1010,7 @@ class BeachStrip(_tk.Canvas if _tk is not None else object):
         super().__init__(master, highlightthickness=0, bd=0)
         self._pal = dict(palette or PALETTE)
         self._dpi = max(1.0, float(dpi or 1.0))
-        self._logical_h = max(90, int(height))
+        self._logical_h = max(56, int(height))
         self._rnd = random.Random(seed)
         self._phase = 0.0
         self._after = None

@@ -289,22 +289,26 @@ class Session:
                         pass
 
         merged_note = ""
+        merge_glyphs = {}
+        merge_stroke = None
         if merge_from:
             sources = self._resolve_merge(merge_from)
-            base = builder.import_fonts(sources, params)
-            if base:
-                # 已有的字优先用新写的；新库没有的字从旧库导入
-                have = {ch for ch, _, _ in cells}
-                extra = [(ch, m, {"char": ch, "imported": True,
-                                  "pass": p + 1})
-                         for ch, ms in base.items() if ch not in have
-                         for p, m in enumerate(ms)]
-                cells = cells + extra
-                merged_note = "并入 %d 字（%d 套）" % (len(base), len(sources))
+            target_h = float(params.get("target_h") or autotune.TARGET_H)
+            # 用轮廓合并（不是掩膜）：老字放大到同一字面高时笔宽同比放大，
+            # 和新写的字天然一致，也没有二次栅格化的糊边。
+            info = {}
+            merge_glyphs = builder.import_outlines(
+                sources, target_h=target_h,
+                baseline=float(params.get("baseline", 100)), info=info)
+            merge_stroke = info.get("stroke_units")
+            if merge_glyphs:
+                merged_note = "并入 %d 字（轮廓缩放，未栅格化；%d 套）" % (
+                    len(merge_glyphs), len(sources))
 
         meta = builder.build_library(
             cells, out_dir, lib_id, name, passes=self.passes,
-            params=params, tweaks=tweaks, family=family, progress=progress)
+            params=params, tweaks=tweaks, family=family, progress=progress,
+            merge_glyphs=merge_glyphs, merge_stroke_units=merge_stroke)
         target = out_dir
         cal_path = ""
         lib = None

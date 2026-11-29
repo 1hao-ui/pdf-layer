@@ -15,7 +15,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 
+import tempfile  # noqa: E402
+
 import theme  # noqa: E402
+
+# 历史文件放到临时文件，绝不碰真实 %LOCALAPPDATA%\ZTi
+_HIST_FD, _HIST_PATH = tempfile.mkstemp(prefix="zw_hist_", suffix=".json")
+os.close(_HIST_FD)
+os.unlink(_HIST_PATH)
+os.environ["ZTI_HISTORY_FILE"] = _HIST_PATH
 
 
 RESULTS = []
@@ -65,6 +73,76 @@ def main():
         check("预览/答案编辑是横向分栏", orient == "horizontal", orient)
         panes = list(app.right_paned.panes())
         check("右侧两栏（预览 + 编辑）", len(panes) == 2, len(panes))
+        try:
+            n_tabs = len(app.editor_tabs.tabs())
+            tab_texts = [app.editor_tabs.tab(t, "text").strip()
+                         for t in app.editor_tabs.tabs()]
+        except Exception:
+            n_tabs, tab_texts = 0, []
+        check("编辑区两个页签（作答/设置）", n_tabs == 2
+              and tab_texts == ["作答", "设置"], tab_texts)
+        check("答题界面有上传字体入口",
+              callable(getattr(app, "_upload_font", None)))
+        from tkinter import ttk as _ttk
+
+        def _find_btn(widget, needle):
+            try:
+                for ch in widget.winfo_children():
+                    if isinstance(ch, _ttk.Button) and needle in str(
+                            ch.cget("text")):
+                        return True
+                    if _find_btn(ch, needle):
+                        return True
+            except Exception:
+                pass
+            return False
+
+        check("顶栏有字库入口", _find_btn(app.toolbar, "字库"))
+        check("顶栏有做题历史入口", _find_btn(app.toolbar, "历史"))
+
+        class _ToolbarWidth(object):
+            width = 1200
+        app._on_toolbar_configure(_ToolbarWidth())
+        check("窄窗口顶栏收成图标/短标签",
+              app.btn_ai.cget("text").strip() == "AI"
+              and app.btn_history.cget("text") == ""
+              and app.btn_generate.cget("text").strip() == "生成",
+              (app.btn_ai.cget("text"), app.btn_history.cget("text")))
+        _ToolbarWidth.width = 1600
+        app._on_toolbar_configure(_ToolbarWidth())
+        check("宽窗口恢复完整标签",
+              app.btn_history.cget("text").strip() == "历史"
+              and app.btn_generate.cget("text").strip() == "生成手写作答",
+              (app.btn_history.cget("text"),
+               app.btn_generate.cget("text")))
+        check("设置里有字库工作台按钮",
+              getattr(app, "btn_fontlab", None) is not None)
+        check("图标按钮有悬停提示",
+              callable(getattr(app, "_tooltip", None)))
+        try:
+            import fontlab_gui
+            has_dialog = callable(getattr(fontlab_gui, "import_dialog", None))
+        except Exception:
+            has_dialog = False
+        check("字体上传对话框可用", has_dialog)
+        check("设置里有纸张/材质控件",
+              app.paper_size_box.winfo_exists()
+              and bool(app._paper_chips) and bool(app._ink_chips))
+        check("设置有目录/文件名",
+              app.var_outdir.get() != "" and app.var_outname.get() != "")
+        check("输出页签有格式选择（PDF/图片）",
+              hasattr(app, "var_outfmt") and app._out_fmt() == "pdf")
+        app.var_outfmt.set("图片 PNG")
+        app._on_out_format_change()
+        check("切到图片后文件名/路径都变 .png",
+              app._out_fmt() == "png"
+              and app._stamped_name().endswith(".png")
+              and app._compose_out_path().endswith(".png"),
+              (app._stamped_name(), app._compose_out_path()))
+        app.var_outfmt.set("PDF")
+        app._on_out_format_change()
+        check("切回 PDF 后文件名变回 .pdf",
+              app._stamped_name().endswith(".pdf"), app._stamped_name())
 
         # ---- 图标 / 沙滩条 ----
         import icons
@@ -91,6 +169,74 @@ def main():
         app.toggle_log()
         root.update_idletasks()
         check("日志可收起", app._log_open is False and not managed(app.log_body))
+
+        # ---- 做题历史 ----
+        import worksheet
+        import worksheet_history
+        app._dlg_history()
+        root.update_idletasks()
+        check("做题历史窗口可打开",
+              app._history_win is not None
+              and app._history_win.winfo_exists())
+        empty_text = app._hist_detail.get("1.0", "end")
+        check("空历史给出引导", "还没有做题记录" in empty_text)
+        rec = worksheet_history.make_record(
+            source=os.path.join(REPO, "tests", "fixtures", "worksheet",
+                                "作业A.pdf"),
+            output=os.path.join(zw.OUT_DIR, "历史测试.pdf"),
+            kind="pdf", questions=1, answered=1, coverage=1.0,
+            answer_mode="inline", ink=(170, 42, 46),
+            paper={"size": "auto", "landscape": False,
+                   "material": "clean"},
+            answers={"4.2.1": "220/10 = 22"},
+            sizes={"4.2.1": 14.0}, aligns={"4.2.1": "center"},
+            numbers="4.2.1", pages=2, ai=True, app_version="1.7")
+        worksheet_history.add(rec)
+        app._hist_records = app._history_load()
+        app._history_refresh_list()
+        check("历史列表显示 1 条", app._hist_list.size() == 1,
+              app._hist_list.size())
+        detail = app._hist_detail.get("1.0", "end")
+        check("历史详情含题数/答案",
+              "1 题有答案" in detail and "220/10" in detail)
+        app._hist_filter.set("不存在的关键词")
+        app._history_refresh_list()
+        check("历史筛选无结果", app._hist_list.size() == 0)
+        app._hist_filter.set("")
+        app._history_refresh_list()
+        # 合成一页版面，验证答案/字号/对齐能按题号还原
+        app.live_preview_on = False
+        app.spec = {"pages": [{
+            "page": 0, "width_pt": 595.0, "height_pt": 842.0,
+            "questions": [{
+                "id": "Q4.2.1", "number": "4.2.1", "text": "题干",
+                "rect": [50, 50, 550, 150],
+                "answer_rect": [50, 150, 550, 250],
+                "answer_lines": 4, "confidence": 0.9}]}]}
+        app.questions = worksheet.questions_brief(app.spec)
+        app._full_by_id = {
+            "Q4.2.1": app.spec["pages"][0]["questions"][0]}
+        check("历史答案按题号还原",
+              app._history_apply_answers(rec) == 1
+              and app.answers.get("Q4.2.1", "").startswith("220/10"))
+        check("历史字号/对齐还原",
+              app.sizes.get("Q4.2.1") == 14.0
+              and app.aligns.get("Q4.2.1") == "center")
+        rec_png = worksheet_history.make_record(
+            source=os.path.join(REPO, "tests", "fixtures", "worksheet",
+                                "作业A.pdf"),
+            output=os.path.join(zw.OUT_DIR, "历史测试.png"),
+            kind="png", questions=1, answered=1, coverage=1.0,
+            answer_mode="inline", ink=(24, 64, 160),
+            answers={"4.2.1": "图"}, app_version="1.7")
+        app._history_apply_style(rec_png)
+        check("历史续做恢复图片格式",
+              app._out_fmt() == "png"
+              and app.var_outname.get().endswith("_续做.png"),
+              (app._out_fmt(), app.var_outname.get()))
+        app.var_outfmt.set("PDF")
+        app._on_out_format_change()
+        app._history_close()
 
         # ---- 高级折叠 ----
         check("答案编辑控件齐全（输出目录/文件名）",
@@ -128,6 +274,13 @@ def main():
               "170" in sig and "kraft" in sig and "B5" in sig)
 
         # ---- 状态 ----
+        app.live_preview_on = False
+        ok = app.load_source(
+            os.path.join(REPO, "tests", "fixtures", "worksheet", "作业A.pdf"),
+            numbers="4.2.1,4.2.2")
+        check("显式题号同步到输入框",
+              ok and app.var_numbers.get() == "4.2.1,4.2.2",
+              app.var_numbers.get())
         app._update_status()
         check("状态栏有文案", bool(app.status_label.cget("text")))
     except Exception:
@@ -140,6 +293,12 @@ def main():
             pass
         try:
             root.destroy()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(_HIST_PATH):
+                os.remove(_HIST_PATH)
+            os.environ.pop("ZTI_HISTORY_FILE", None)
         except Exception:
             pass
 

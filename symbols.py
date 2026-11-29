@@ -345,6 +345,13 @@ def make_han_hand(size_pt=None, seed=20261118, jitter=1.0, ink=None,
     else:
         main = han_main_font()
         han_variants = _han_variant_fonts()
+        try:
+            from fontlib import registry
+            act = registry.active("han")
+            if act:
+                lib_name = act.get("name") or act.get("id") or lib_name
+        except Exception:
+            pass
 
     if not main:
         # 没有可用的汉字库：退到老 ZTi 亲笔库；再不行就用符号库兜底（不崩）。

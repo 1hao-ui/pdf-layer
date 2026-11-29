@@ -34,6 +34,16 @@ except Exception:                                                # pragma: no co
     _theme = None
 
 
+def import_dialog(master, on_done=None, initial_paths=None):
+    """「上传字体文件（TTF/OTF/TTC）」对话框；返回对话框对象。
+
+    主界面和字库工作台共用：选文件 → 看识别结果（字体名/字数/类型）→
+    一键导入、自动校准、可选设为当前字库。导入逻辑在 ``fontlib.importer``，
+    这里只管界面。
+    """
+    return _ImportDialog(master, on_done=on_done, initial_paths=initial_paths)
+
+
 class _ImportDialog:
     def __init__(self, master, on_done=None, initial_paths=None):
         self.master = master
@@ -47,9 +57,15 @@ class _ImportDialog:
         self.win = tk.Toplevel(master)
         self.win.title("上传字体文件")
         self.win.transient(master)
+        self._beach = None
+        if _theme is not None:
+            try:
+                _theme.apply_theme(self.win, dark=False)
+            except Exception:
+                pass
         try:
-            self.win.geometry("660x560")
-            self.win.minsize(560, 460)
+            self.win.geometry("720x820")
+            self.win.minsize(620, 700)
         except Exception:
             pass
 
@@ -64,6 +80,16 @@ class _ImportDialog:
                  "算好字号与字距校准，并登记到字库列表。\n"
                  "请只导入你自己有权使用的字体。").pack(anchor="w", pady=(4, 0))
 
+        try:
+            if _theme is not None and getattr(_theme, "BeachStrip", None):
+                dpi = max(1.0, float(self.win.winfo_fpixels("1i")) / 96.0)
+                self._beach = _theme.BeachStrip(
+                    self.win, palette=dict(getattr(_theme, "PALETTE", {})),
+                    dpi=dpi, height=56)
+                self._beach.pack(fill="x", padx=14, pady=(2, 4))
+        except Exception:
+            self._beach = None
+
         tools = ttk.Frame(self.win, padding=(14, 6))
         tools.pack(fill="x")
         ttk.Button(tools, text="选择字体文件…", command=self._add).pack(side="left")
@@ -77,7 +103,7 @@ class _ImportDialog:
         mid.pack(fill="both", expand=True)
         self.listbox = tk.Listbox(mid, height=5, exportselection=False)
         self.listbox.pack(fill="x")
-        self.info = tk.Text(mid, height=7, wrap="word", bd=0,
+        self.info = tk.Text(mid, height=5, wrap="word", bd=0,
                             background="#f6f8fa", foreground="#374151")
         self.info.pack(fill="x", pady=(6, 0))
         self.info.configure(state="disabled")
@@ -86,12 +112,13 @@ class _ImportDialog:
         form.pack(fill="x")
         ttk.Label(form, text="字库名称").grid(row=0, column=0, sticky="w")
         self.var_name = tk.StringVar(value="")
-        ttk.Entry(form, textvariable=self.var_name, width=26).grid(
-            row=0, column=1, sticky="w", padx=(6, 16))
+        ttk.Entry(form, textvariable=self.var_name, width=20).grid(
+            row=0, column=1, sticky="w", padx=(6, 14))
         ttk.Label(form, text="字库 id").grid(row=0, column=2, sticky="w")
         self.var_id = tk.StringVar(value="")
-        ttk.Entry(form, textvariable=self.var_id, width=18).grid(
-            row=0, column=3, sticky="w", padx=6)
+        ttk.Entry(form, textvariable=self.var_id, width=12).grid(
+            row=0, column=3, sticky="ew", padx=6)
+        form.columnconfigure(3, weight=1)
         self.var_activate = tk.BooleanVar(value=True)
         ttk.Checkbutton(form, text="导入后设为当前字库",
                         variable=self.var_activate).grid(
@@ -235,6 +262,11 @@ class _ImportDialog:
                                    text="导入后的字形总览")
 
     def close(self):
+        try:
+            if self._beach is not None:
+                self._beach.stop()
+        except Exception:
+            pass
         try:
             self.win.destroy()
         except Exception:

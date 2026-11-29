@@ -231,7 +231,7 @@ def test_icons_and_beach():
     a = app()
     import icons
     check_names = ("write", "style", "out", "render", "pdf", "plus",
-                   "trash", "image", "refresh", "dots")
+                   "trash", "image", "refresh", "dots", "history")
     for name in check_names:
         assert name in icons.names(), name
     assert icons.image("render", 18, dpi=1.5) is not None

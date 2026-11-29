@@ -1,14 +1,14 @@
 {
-  "style_note": "汉字 ZTi-Han 2 套 + 符号 ZTi-Sym 固定 pass2",
+  "style_note": "汉字 ZTi-Han 补字第1批 2 套 + 符号 ZTi-Sym 固定 pass2",
   "main_font": "pass2.ttf",
   "math_font": "pass2.ttf",
-  "han_dir": "ZTi-Han",
+  "han_dir": "ziti-han-bu01",
   "sym_dir": "ZTi-Sym",
   "cal_han": {
-    "size_scale": 1.5168,
+    "size_scale": 1.4137,
     "dy": 0.0,
     "dx": 0.0,
-    "adv_scale": 0.7028
+    "adv_scale": 0.754
   },
   "cal_sym": {
     "size_scale": 1.4441,
@@ -17,23 +17,23 @@
     "adv_scale": 1.0
   },
   "text": {
-    "w": 274.25,
-    "h": 49.25,
+    "w": 303.75,
+    "h": 49.75,
     "size": [
-      1097,
-      197
+      1215,
+      199
     ],
     "mode": "RGBA",
-    "sha": "7c3ea3866af53ebc82c7c845e07eb096d8e60f59787f7cd5f78c88aa907d1894"
+    "sha": "c2953e4a5967e8f2392d3715c6e993485fab69b84f5655b29a78b3f185c19d54"
   },
   "formula": {
-    "w": 339.0,
-    "h": 25.5,
+    "w": 341.25,
+    "h": 25.25,
     "size": [
-      1356,
-      102
+      1365,
+      101
     ],
     "mode": "RGBA",
-    "sha": "f0de8f853c25b3f47649b8918a52949868ba0a9b5631b18ea175477b8e36f454"
+    "sha": "c6d09cd3378d89cfae85f9993e5b95b14d1c1ce1a195f3843fa80401e1010b55"
   }
 }

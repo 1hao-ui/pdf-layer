@@ -58,14 +58,16 @@ def load_images(paths):
 
 
 def gray_and_alpha(img):
-    """返回 (灰度图, alpha 图或 None)。透明底的导出以 alpha 为墨迹。"""
+    """返回 (灰度图, None)。
+
+    RGBA 一律先叠到白底再按灰度阈值：透明背景（数位板导出、PDF 渲染）里
+     alpha=0 的是**纸**，不是墨迹；早先把 alpha<128 当墨迹会把整页背景判成
+     「写满」，切出来全是黑块。alpha 通道不再参与切字判断。
+    """
     if img.mode == "RGBA":
-        alpha = img.getchannel("A")
-        if _alpha_has_ink(alpha):
-            bg = Image.new("RGBA", img.size, (255, 255, 255, 0))
-            bg.alpha_composite(img)
-            return bg.convert("L"), alpha
-        return img.convert("L"), None
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        bg.alpha_composite(img)
+        return bg.convert("L"), None
     return img.convert("L"), None
 
 

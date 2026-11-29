@@ -88,6 +88,18 @@
       "dy": -1.0,
       "dx": 9.5,
       "adv_scale": 0.7088
+    },
+    "字体输出/ziti-han-bu01/pass1.ttf": {
+      "size_scale": 1.383,
+      "adv_scale": 0.7708,
+      "dy": 0.0,
+      "dx": 0.0
+    },
+    "字体输出/ziti-han-bu01/pass2.ttf": {
+      "size_scale": 1.4137,
+      "adv_scale": 0.754,
+      "dy": 0.0,
+      "dx": 0.0
     }
   },
   "base_size_pt": 12.4,

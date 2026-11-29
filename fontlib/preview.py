@@ -72,10 +72,12 @@ def render_block(font_paths, text, size_pt=12.4, width_pt=404,
 
 
 def compare(candidate, current, text, out_png, size_pt=12.4, width_pt=404,
-            labels=("自建字库", "当前字库"), cal=None):
+            labels=("自建字库", "当前字库"), cal=None, fallback=True):
     """上下两栏并排预览，返回输出路径。
 
     candidate/current 是字体路径列表（第一个当主字体）。
+    ``fallback=False`` 时不做缺字回退——用于「加字前 vs 加字后」对照，
+    缺的字会真的空出来（否则旧库会借新库的字，看不出差别）。
     注意：render_block 返回的图是**像素**，w/h 是 **pt**；画布一律按像素拼，
     混用会让第二栏被裁掉（旧版就是这样）。
     """
@@ -83,7 +85,8 @@ def compare(candidate, current, text, out_png, size_pt=12.4, width_pt=404,
     for paths in (candidate, current):
         try:
             img, w, h = render_block(paths, text, size_pt=size_pt,
-                                     width_pt=width_pt, cal=cal)
+                                     width_pt=width_pt, cal=cal,
+                                     fallback=fallback)
             blocks.append((img, w, h, ""))
         except Exception as e:      # noqa: BLE001
             blocks.append((None, 0, 0, repr(e)))
