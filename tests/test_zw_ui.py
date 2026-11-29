@@ -8,6 +8,7 @@
 菜单与日志抽屉能开合、编辑区控件齐全。没有显示环境时 SKIP。
 """
 import os
+import subprocess
 import sys
 import traceback
 
@@ -143,6 +144,48 @@ def main():
         app._on_out_format_change()
         check("切回 PDF 后文件名变回 .pdf",
               app._stamped_name().endswith(".pdf"), app._stamped_name())
+
+        # ---- 输出目录不存在时的兜底（绿色包默认没有 out/）----
+        with tempfile.TemporaryDirectory(prefix="zw_out_") as td:
+            missing = os.path.join(td, "nested", "out")
+            got = app._dialog_dir(missing)
+            check("另存为初始目录会自动创建或退回已存在目录",
+                  bool(got) and os.path.isdir(got), got)
+            target, err = app._ensure_outdir(missing)
+            check("输出目录不存在时自动创建", not err and os.path.isdir(target),
+                  (target, err))
+            bad = os.path.join(td, "not_a_dir")
+            with open(bad, "w", encoding="utf-8") as fp:
+                fp.write("x")
+            _target, bad_err = app._ensure_outdir(bad)
+            check("输出路径是文件时给出明确错误", bool(bad_err), bad_err)
+
+            # os.startfile 被系统拒绝时，应回退到 explorer.exe
+            orig_start = os.startfile
+            orig_popen = subprocess.Popen
+            calls = []
+
+            class _Dummy:
+                pass
+
+            def _fake_start(_path):
+                raise PermissionError(13, "拒绝访问。")
+
+            def _fake_popen(args, **_kw):
+                calls.append(list(args))
+                return _Dummy()
+
+            os.startfile = _fake_start
+            subprocess.Popen = _fake_popen
+            app.var_outdir.set(missing)
+            try:
+                app._open_outdir()
+            finally:
+                os.startfile = orig_start
+                subprocess.Popen = orig_popen
+            check("startfile 被拒时回退 explorer.exe",
+                  bool(calls) and calls[0][0].lower().startswith("explorer"),
+                  calls[:1])
 
         # ---- 图标 / 沙滩条 ----
         import icons

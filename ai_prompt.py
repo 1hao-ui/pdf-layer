@@ -474,9 +474,12 @@ def worksheet_prompt(spec=None, include_charset=True, max_questions=80):
                    for pg in (spec or {}).get("pages") or []
                    for q in pg.get("questions") or [])
 
-    # 只有真的带了截图才提截图，避免绝大多数题目被无关指令干扰
-    crop_note = ("- 题干可能是 null（扫描页无文字层）：这类题的题干以题目区域截图给出，"
-                 "按截图理解题意后作答，仍然只输出 JSON。\n" if has_crop else "")
+    # 只有真的带了截图才提截图，避免绝大多数题目被无关指令干扰。
+    # 数字版 PDF 的电路图/几何图也只存在于截图里（文字层没有图），所以这里要
+    # 明确要求「图上的数值必须从截图读」，否则模型只会写「如图可解得」。
+    crop_note = ("- 题目区域截图已按题序附在消息里（含电路图/几何图/图注）。题干写「如图 X 所示」"
+                 "而文字里没有参数时，参数必须从截图上的标注读出来；题干是 null 的题同样看图作答。"
+                 "仍然只输出 JSON。\n" if has_crop else "")
 
     head = r"""你是「手写作业答题器」：下面是一份作业的版面分析结果，请逐题作答；
 答案会被渲染成手写笔迹，写进每题答题区。
@@ -507,7 +510,11 @@ def worksheet_prompt(spec=None, include_charset=True, max_questions=80):
 - 每题以「解：」开头；有数值或结论的题，结尾用「答：……」收口。
 - 先一句依据（如「由换路定则可知」），再写公式与代入，再给结果和单位；不要只堆等式。
 - 用「，」「。」自然断句，不要压成一行短句；也不要写总结废话。
-- 每题不超过【题目清单】给的「可写字数」，宁短勿长（超了会缩字号或溢出）。
+- 字数没有上限，也别想着凑字：把推导、代入、数值、结论写完整。答题区只是排版参考，
+  真写不下时程序会自动缩字号或续页，绝不因为你写得长而失败。
+- 必须落到具体结果：计算题给数值和单位，说明/证明题给明确结论。
+  严禁用「由…可解得」「按图代入」「如上」「同上」「略」这类占位语代替答案；
+  写不出数值就说明缺什么已知量，而不是含糊收尾。
 - 答案按答题区宽度自动换行：不要自己加缩进、分栏或强制换行。
 """
     head = head.replace("{crop_note}", crop_note)
@@ -530,8 +537,8 @@ def worksheet_prompt(spec=None, include_charset=True, max_questions=80):
                 lines.append("  题干：%s" % text)
             else:
                 lines.append("  题干：（无文字层，见题目区域截图）")
-            lines.append("  答题区：约 %d 行 × 每行约 %d 字 ≈ %d 字"
-                         % (it["lines"], it["per_line"], it["max_chars"]))
+            lines.append("  答题区：约 %d 行 × 每行约 %d 字（排版参考量，不是字数上限）"
+                         % (it["lines"], it["per_line"]))
         lines.append("")
         lines.append("请直接输出 {\"answers\": {...}}。")
         body = "\n".join(lines)

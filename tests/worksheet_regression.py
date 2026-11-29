@@ -351,7 +351,9 @@ def test_answer_height_estimate():
     h_plain = worksheet.estimate_answer_height(plain, 400, size, lp)
     h_frac = worksheet.estimate_answer_height(frac, 400, size, lp)
     h_sqrt = worksheet.estimate_answer_height(sqrt_t, 400, size, lp)
-    assert abs(h_plain - 22.9) < 0.5, "纯文字一行应≈22.9pt，实际 %.1f" % h_plain
+    # 自建补字库里最高的字比字库自带 ascender 高，行框按真实轮廓兜底后
+    # 会比 1 个行距略高（24pt 以内），不再是精确的 22.9。
+    assert 22.4 <= h_plain <= 24.2, "纯文字一行应≈22.9–23.7pt，实际 %.1f" % h_plain
     assert 29.0 <= h_frac <= 34.0, "分数一行应≈31.3pt，实际 %.1f" % h_frac
     assert 0.0 <= h_sqrt - h_plain <= 3.0, \
         "根号只应比纯文字高一点（radical 上横/下勾）：%.1f vs %.1f" % (h_sqrt, h_plain)

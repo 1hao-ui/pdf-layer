@@ -102,6 +102,8 @@ MIN_GRAY_LINE_LEN = 40.0          # 横线长度下限（pt），滤掉短下划
 GRAY_LINE_YDUP_PT = 1.2           # 同一横线的 y 抖动合并阈值（pt）
 CONTINUATION_GAP_RATIO = 0.9      # 题内换行：行间距 ≤ 中位行高×比例 视为同一题
 CONTINUATION_GAP_MIN_PT = 6.0     # 但至少容忍 6pt 的换行间距
+WRAP_RIGHT_TOL_RATIO = 0.12       # 上一行右端距正文右边界在此比例内 → 视为自动折行
+WRAP_LEFT_TOL_PT = 3.0            # 折行后左边界与正文左边界的允许偏差（pt）
 MAX_QUESTIONS_PER_PAGE = 80
 QUESTION_GROUP_GAP_RATIO = 8.0    # 扫描件：题目块内行间距上限 = 中位行高×比例
 STACK_GAP_PT = 6.0                # 题目排布很紧时，各题答题区之间的间隔（pt）
@@ -190,7 +192,8 @@ BLANK_ANSWER_GAP_PT = 18.0        # 两道题答案之间留白
 # 语义硬换行标记，必须与 hwrender.HARD_BREAK 一致。
 # 作用：告诉渲染器「这里写完一句/算完一步，必须另起一行」。不能直接用 '\n'，
 # 因为 hwrender._paragraphs() 把单个 '\n' 当编辑器软换行合并掉。
-HARD_BREAK = "\u2028"
+HARD_BREAK = "\u2028"       # AI 自己换的行：必须另起一行
+SOFT_BREAK = "\u2029"       # 句末/算式算完：优先断，但允许下一句接着写
 
 
 # ======================================================================
@@ -413,6 +416,44 @@ def _pdf_image_rects(page, page_w, page_h):
                       round(r[2], 1), round(r[3], 1)])
     rects.sort(key=lambda rc: (rc[1], rc[0]))
     return rects
+
+
+_CROP_FIGURE_RE = re.compile(r"如图|见图|下图|上图|电路图|几何图|示意图|下表|见表")
+PDF_CROP_ZOOM = 1.8               # 题目区域截图缩放（1.8× ≈ 130dpi，够认图上的标注）
+PDF_CROP_MAX_PX_H = 1600          # 单张截图高度上限（像素），防止超大图拖慢请求
+
+
+def _question_needs_crop(qrect, image_rects, text):
+    """这道题要不要给 AI 裁一张图：题块里有插图，或题干提到「如图/见表」。"""
+    for ir in image_rects or []:
+        if (ir[0] < qrect[2] and ir[2] > qrect[0]
+                and ir[1] < qrect[3] and ir[3] > qrect[1]):
+            return True
+    return bool(_CROP_FIGURE_RE.search(text or ""))
+
+
+def _pdf_question_crop(page, rect, zoom=PDF_CROP_ZOOM, pad=3.0):
+    """把 PDF 页上一个矩形渲染成 PNG base64（供 AI 读图；文字层里没有图）。
+
+    数字版 PDF 的电路图/几何图只是图片块，文字层里一个字符都没有。不给截图的话
+    模型只能写「如图可解得」，这正是「答案全是空话」的主因。
+    """
+    import pymupdf as fitz
+    page_w = float(page.rect.width)
+    page_h = float(page.rect.height)
+    rect = [max(0.0, rect[0] - pad), max(0.0, rect[1] - pad),
+            min(page_w, rect[2] + pad), min(page_h, rect[3] + pad)]
+    if rect[2] - rect[0] < 12.0 or rect[3] - rect[1] < 12.0:
+        return None
+    z = float(zoom)
+    if (rect[3] - rect[1]) * z > PDF_CROP_MAX_PX_H:
+        z = PDF_CROP_MAX_PX_H / float(rect[3] - rect[1])
+    try:
+        pix = page.get_pixmap(matrix=fitz.Matrix(z, z),
+                              clip=fitz.Rect(*rect), alpha=False)
+        return base64.b64encode(pix.tobytes("png")).decode("ascii")
+    except Exception:
+        return None
 
 
 def _collect_gray_lines(page, page_w):
@@ -663,6 +704,23 @@ def reflow_answer_regions(spec, page=None):
 # ======================================================================
 # 数字版 PDF：题目块
 # ======================================================================
+# 图/表注（「题 5-1 图」「图 4-2」「表 3-1」）：属于题目内容，不是「下一段文字」。
+# 它们通常紧贴插图下沿、居中、很短；被当成边界时答题区会被压成 0~4pt。
+_CAPTION_RE = re.compile(
+    r"^\s*(?:题|图|表|Fig\.?|Figure|Tab\.?)\s*"
+    r"[0-9一二三四五六七八九十]+(?:\s*[\-－.．—]\s*[0-9]+)*\s*(?:图|表)?\s*$")
+
+
+def _is_caption_line(text, max_len=24):
+    """这一行像不像图注/表注（题号行不算）。"""
+    t = (text or "").strip()
+    if not t or len(t) > max_len:
+        return False
+    if parse_question_number(t) is not None:
+        return False
+    return bool(_CAPTION_RE.match(t))
+
+
 def _pdf_question_stubs(lines, page_w, page_h, page_no, warnings,
                         image_rects=None):
     """从一页的文字行里识别题目块（返回 stubs：rect/text/number/pad/limit）。
@@ -687,6 +745,10 @@ def _pdf_question_stubs(lines, page_w, page_h, page_no, warnings,
     bottom_margin = _clamp(page_h * ANSWER_BOTTOM_MARGIN_RATIO,
                            ANSWER_BOTTOM_MARGIN_MIN, ANSWER_BOTTOM_MARGIN_MAX)
 
+    content_left = min(ln["bbox"][0] for ln in lines)
+    content_right = max(ln["bbox"][2] for ln in lines)
+    content_w = max(1.0, content_right - content_left)
+
     stubs = []
     for k, si in enumerate(starts):
         block = [lines[si]]
@@ -696,14 +758,23 @@ def _pdf_question_stubs(lines, page_w, page_h, page_no, warnings,
             cur = lines[j]["bbox"]
             gap = cur[1] - prev[3]          # 行间距（上行底 → 下行顶）
             same_col = (min(cur[2], prev[2]) - max(cur[0], prev[0])) > 0
-            if gap > max(CONTINUATION_GAP_MIN_PT,
-                         line_h * CONTINUATION_GAP_RATIO) or not same_col:
+            # 换行有两种形态：普通行距（gap 小），或者段落行距被拉大但上一行
+            # 已经顶到正文右边界（Word 自动折行很常见）。只按 gap 判会把后半句
+            # 切成「下一段文字」，题干被截半句、答题区也跟着被压掉。
+            tall = gap > max(CONTINUATION_GAP_MIN_PT,
+                             line_h * CONTINUATION_GAP_RATIO)
+            wrapped = (prev[2] >= content_right - WRAP_RIGHT_TOL_RATIO * content_w
+                       and abs(cur[0] - content_left) <= WRAP_LEFT_TOL_PT)
+            if not same_col or (tall and not wrapped):
                 break
+            if _is_caption_line(lines[j]["text"]):
+                break                       # 图注单独处理，不混进题干正文
             block.append(lines[j])
             j += 1
         qrect = _rect_key(_union_bbox([ln["bbox"] for ln in block]))
         qtext = "".join(ln["text"].strip() for ln in block).strip()
         number = parse_question_number(block[0]["text"])
+        block_ids = {id(ln) for ln in block}
         next_top = (lines[starts[k + 1]]["bbox"][1]
                     if k + 1 < len(starts) else page_h)
         # 题干下方/旁边的插图属于本题：并进题目区，答案从图下面开始写
@@ -716,8 +787,25 @@ def _pdf_question_stubs(lines, page_w, page_h, page_no, warnings,
                 continue                    # 整张图都在本题题干上方
             image_claimed.add(ii)
             qrect = _rect_key(_union_bbox([qrect, ir]))
+        # 图注属于本题：紧贴题块/图的下沿、短、居中。以前它被当成「本题下方
+        # 第一条文字行」，limit 压到图注上沿甚至比题块底还小 → 答题区退化
+        # 成 0~4pt，一页几题的答案全叠在页底（用户实测「答案全错位」）。
+        cap_span = max(line_h * 2.0, 18.0)
+        for ln in lines:
+            if id(ln) in block_ids:
+                continue
+            b = ln["bbox"]
+            if b[1] < qrect[3] - 1.0 or b[1] > qrect[3] + cap_span:
+                continue
+            if not _is_caption_line(ln["text"]):
+                continue
+            block.append(ln)
+            block_ids.add(id(ln))
+            qrect = _rect_key(_union_bbox([qrect, b]))
+            cap_span = max(line_h * 2.0, 18.0)
         # 本题下方第一条「不属于本题块」的文字行（通常就是下一题/页脚）
-        below = [ln for ln in lines if ln["bbox"][1] > qrect[3] + 0.5]
+        below = [ln for ln in lines
+                 if id(ln) not in block_ids and ln["bbox"][1] > qrect[3] + 0.5]
         if below:
             limit = min(ln["bbox"][1] for ln in below) - pad
         else:
@@ -1439,15 +1527,30 @@ def _analyze_pdf(path, page=None, dpi=SCAN_DPI_DEFAULT):
                                 "第 %d 页第 %s 题未识别到答题横线，"
                                 "答题区按空白区域估算"
                                 % (idx + 1, s.get("number") or "?"))
-                    questions = [{
-                        "id": "",
-                        "number": s["number"],
-                        "text": s["text"],
-                        "rect": s["rect"],
-                        "answer_rect": s["answer_rect"],
-                        "answer_lines": s["answer_lines"],
-                        "confidence": _pdf_confidence(s, page_w),
-                    } for s in stubs]
+                    questions = []
+                    for s in stubs:
+                        q = {
+                            "id": "",
+                            "number": s["number"],
+                            "text": s["text"],
+                            "rect": s["rect"],
+                            "answer_rect": s["answer_rect"],
+                            "answer_lines": s["answer_lines"],
+                            "confidence": _pdf_confidence(s, page_w),
+                        }
+                        # 数字版 PDF 的图只在图纸里、文字层没有：给每道「带图」的
+                        # 题裁一张截图，AI 才能读到图上的参数（否则只会写「如图可解得」）。
+                        if _question_needs_crop(s["rect"], image_rects, s["text"]):
+                            b64 = _pdf_question_crop(pg, s["rect"])
+                            if b64:
+                                q["crop_png_base64"] = b64
+                                q["crop_kind"] = "figure"
+                        questions.append(q)
+                    if any(q.get("crop_png_base64") for q in questions):
+                        page_warn.append(
+                            "第 %d 页有 %d 道题带插图，已生成题目区域截图供 AI 读图"
+                            % (idx + 1,
+                               sum(1 for q in questions if q.get("crop_png_base64"))))
                 else:
                     questions = []
                     page_warn.append(
@@ -1866,7 +1969,7 @@ def _em_units(text):
     旧版把 ``\\frac{220}{10}`` 当 16 个半角字符（≈7.2 字宽），实际只有 2 字多，
     结果行数估多、字号被无谓缩小。分数的高度由 FRAC_EXTRA_EM 单独补。
     """
-    s = str(text or "")
+    s = str(text or "").replace(HARD_BREAK, "").replace(SOFT_BREAK, "")
     total, i = 0.0, 0
     while i < len(s):
         j = s.find("$", i)
@@ -2175,7 +2278,7 @@ def _is_han(ch):
 
 
 def semantic_breaks(text):
-    """把答案按「句子写完 / 算式算完」切成硬换行行（用 HARD_BREAK 连接）。
+    """把答案按「句子写完 / 算式算完」切开（用 SOFT_BREAK 连接，优先断行）。
 
     保守规则（宁可少断，也别把句子切碎）：
       1. 句末标点（。！？；… 及半角 !?;）之后断行，连续句末标点一并收进本行；
@@ -2196,10 +2299,10 @@ def semantic_breaks(text):
     calc_body = False     # 片段里已出现数字/字母（避免 "=" 后直接跟汉字就断）
     i, n = 0, len(s)
 
-    def flush():
+    def flush(kind=SOFT_BREAK):
         line = "".join(cur).strip()
         if line:
-            out.append(line)
+            out.append((line, kind))
         cur.clear()
 
     while i < n:
@@ -2217,7 +2320,7 @@ def semantic_breaks(text):
             i += 1
             continue
         if ch in ("\n", HARD_BREAK):
-            flush()
+            flush(HARD_BREAK)
             calc = calc_body = False
             i += 1
             continue
@@ -2260,7 +2363,13 @@ def semantic_breaks(text):
         cur.append(ch)
         i += 1
     flush()
-    return HARD_BREAK.join(x for x in out if x.strip())
+    parts = []
+    for line, kind in out:
+        if not line.strip():
+            continue
+        parts.append(line)
+        parts.append(kind)
+    return "".join(parts[:-1])
 
 
 # ---------------------------------------------------------------- 空白答题页
@@ -2289,19 +2398,34 @@ def _split_answer_chunks(text, width_pt, max_lines, size_pt):
     只按 HARD_BREAK 切，不会把一句话劈开；最后一块仍可能超长，交给
     fit_answer_size 缩字号兜底。
     """
-    pieces = [p for p in str(text).split(HARD_BREAK)]
-    out, cur = [], []
-    for piece in pieces:
-        trial = HARD_BREAK.join(cur + [piece]) if cur else piece
+    # 句末软断点也可以作为分块边界：2026-11-29 起句子不再强制独占一行，
+    # 一个 AI 步骤可能是一整段，只按 HARD_BREAK 切会切不开。
+    raw = str(text)
+    pieces, marks = [], []
+    buf = ""
+    for ch in raw:
+        if ch in (HARD_BREAK, SOFT_BREAK):
+            if buf.strip():
+                pieces.append(buf)
+                marks.append(ch)
+            buf = ""
+        else:
+            buf += ch
+    if buf.strip():
+        pieces.append(buf)
+        marks.append(HARD_BREAK)
+    out, cur = [], ""
+    for piece, mark in zip(pieces, marks):
+        trial = cur + piece + mark
         if cur and estimate_answer_height(
                 trial, width_pt, size_pt) > max_lines * round(
                     size_pt * LINE_RATIO, 1):
-            out.append(HARD_BREAK.join(cur))
-            cur = [piece]
+            out.append(cur)
+            cur = piece + mark
         else:
-            cur.append(piece)
-    if cur:
-        out.append(HARD_BREAK.join(cur))
+            cur = trial
+    if cur.strip():
+        out.append(cur)
     return [x for x in out if x.strip()] or [str(text)]
 
 

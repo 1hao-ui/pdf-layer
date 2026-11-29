@@ -39,6 +39,7 @@ import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -595,7 +596,7 @@ class WorksheetWindow:
         self._outname_custom = False
         self.out_format = "pdf"          # pdf / png（输出格式）
 
-        root.title("ZTi 智能做题助手 v%s" % APP_VERSION)
+        root.title("ZTi 智能做题助手 v1.2 v%s" % APP_VERSION)
         _set_window_icon(root)
         self._setup_window_geometry()
         self._build_ui()
@@ -1661,11 +1662,44 @@ class WorksheetWindow:
             self._warn("字库工作台打不开：%r" % (exc,))
 
     def _open_outdir(self):
-        d = (self.var_outdir.get() or "").strip() or OUT_DIR
+        target, err = self._ensure_outdir()
+        if err:
+            self._warn("找不到可用的输出目录：\n%s\n\n%s\n\n"
+                       "请点输出目录旁的文件夹按钮重新选一个位置。"
+                       % (target, err))
+            return
+        first_err = None
         try:
-            os.startfile(os.path.abspath(d))
+            os.startfile(target)
+            return
         except Exception as exc:
-            self._warn("打不开输出目录：%r" % (exc,))
+            # 部分 Windows / 受限令牌下 ShellExecute 打开文件夹会报
+            # PermissionError(13)；直接起 explorer.exe 通常仍然可用。
+            first_err = exc
+            self.log("[warning] os.startfile 打不开目录：%r" % (exc,))
+        norm = os.path.normpath(target)
+        for args in (["explorer.exe", norm],
+                     ["explorer.exe", "/select,", norm]):
+            try:
+                subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                self.log("已用 explorer.exe 打开输出目录：%s" % target)
+                return
+            except Exception as exc:
+                first_err = exc
+        copied = False
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(target)
+            copied = True
+        except Exception:
+            pass
+        self._warn("打不开输出目录：\n%s\n\n%s\n\n%s"
+                   % (target,
+                      "%s: %s" % (type(first_err).__name__, first_err),
+                      "路径已复制到剪贴板，可粘贴到资源管理器地址栏打开。"
+                      if copied else "请手动在资源管理器里打开这个路径。"))
 
     def _collapsible(self, parent, title, open=False):
         """卡片内可折叠小节；返回内容容器。"""
@@ -3200,6 +3234,54 @@ class WorksheetWindow:
         return self._load_page_image(page_idx), "layout"
 
     # ------------------------------------------------------ 输出路径 / 文件名
+    def _out_dir_value(self):
+        return (self.var_outdir.get() or "").strip() or OUT_DIR
+
+    def _ensure_outdir(self, path=None):
+        """确保输出目录存在；返回 (目录, 错误)。错误为空表示可用。"""
+        raw = path if path is not None else self._out_dir_value()
+        target = os.path.abspath(os.path.expanduser(os.path.expandvars(
+            str(raw or ""))))
+        if not target:
+            return OUT_DIR, "输出目录为空"
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as exc:
+            return target, "%s: %s" % (type(exc).__name__, exc)
+        if not os.path.isdir(target):
+            return target, "这个路径不是文件夹（可能是一个同名文件）"
+        return target, ""
+
+    def _dialog_dir(self, path=None):
+        """文件对话框的初始目录：不存在时先尝试创建，创建不了就逐级退回。
+
+        绿色包默认不带 out/；直接把不存在的目录交给 Windows 文件对话框，
+        「另存为 / 选择目录」会提示「找不到目录」。这里保证 initialdir 永远
+        是一个已存在的目录。
+        """
+        raw = path if path is not None else self._out_dir_value()
+        target = os.path.abspath(os.path.expanduser(os.path.expandvars(
+            str(raw or ""))))
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception:
+            pass
+        cur = target
+        while cur and not os.path.isdir(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if cur and os.path.isdir(cur):
+            return cur
+        for fallback in (OUT_DIR, APP_BASE, os.path.expanduser("~")):
+            try:
+                if fallback and os.path.isdir(fallback):
+                    return os.path.abspath(fallback)
+            except Exception:
+                continue
+        return os.getcwd()
+
     def _out_fmt(self):
         """当前输出格式：pdf（默认）/ png（逐页图片）。"""
         try:
@@ -3273,8 +3355,10 @@ class WorksheetWindow:
         try:
             path = filedialog.askdirectory(
                 parent=self.root, title="选择输出目录",
-                initialdir=(self.var_outdir.get() or OUT_DIR))
-        except Exception:
+                initialdir=self._dialog_dir())
+        except Exception as exc:
+            self._warn("打不开「选择输出目录」：\n%r\n\n"
+                       "可以手动在输入框里填一个已存在的文件夹。" % (exc,))
             return
         if path:
             self.var_outdir.set(path)
@@ -3616,9 +3700,10 @@ class WorksheetWindow:
         try:
             path = filedialog.askopenfilename(
                 parent=self.root, title="打开答案 JSON",
-                initialdir=OUT_DIR,
+                initialdir=self._dialog_dir(OUT_DIR),
                 filetypes=[("答案 JSON", "*.json"), ("所有文件", "*.*")])
-        except Exception:
+        except Exception as exc:
+            self._warn("打不开「打开答案」对话框：\n%r" % (exc,))
             return
         if path:
             self.load_answers(path)
@@ -3627,11 +3712,13 @@ class WorksheetWindow:
         try:
             path = filedialog.asksaveasfilename(
                 parent=self.root, title="保存答案 JSON",
-                defaultextension=".json", initialdir=OUT_DIR,
+                defaultextension=".json",
+                initialdir=self._dialog_dir(OUT_DIR),
                 initialfile="做题答案_%s.json"
                             % datetime.now().strftime("%Y%m%d_%H%M%S"),
                 filetypes=[("答案 JSON", "*.json")])
-        except Exception:
+        except Exception as exc:
+            self._warn("打不开「保存答案」对话框：\n%r" % (exc,))
             return
         if path:
             self.save_answers(path)
@@ -4082,11 +4169,13 @@ class WorksheetWindow:
                 title=("生成手写作答（另存图片）" if png
                        else "生成手写作答（另存 PDF）"),
                 defaultextension=ext,
-                initialdir=(self.var_outdir.get() or OUT_DIR),
+                initialdir=self._dialog_dir(),
                 initialfile=name,
                 filetypes=([("PNG 图片", "*.png")] if png
                            else [("PDF", "*.pdf")]))
-        except Exception:
+        except Exception as exc:
+            self._warn("打不开「另存为」对话框：\n%r\n\n"
+                       "把输出目录改成已存在的文件夹，或直接点「生成」。" % (exc,))
             return
         if path:
             path = os.path.abspath(path)
@@ -4138,12 +4227,18 @@ class WorksheetWindow:
                 out_pdf = root + ".png"
         elif cur.lower() != ".pdf":
             out_pdf = root + ".pdf"
+        folder = os.path.dirname(out_pdf) or OUT_DIR
         try:
-            folder = os.path.dirname(out_pdf)
-            if folder:
-                os.makedirs(folder, exist_ok=True)
-        except Exception:
-            self._warn("输出目录不可写：%s" % os.path.dirname(out_pdf))
+            os.makedirs(folder, exist_ok=True)
+        except Exception as exc:
+            self._warn("找不到输出目录，没法保存：\n%s\n\n%s\n\n"
+                       "请点输出目录旁的文件夹按钮，换一个已存在的文件夹。"
+                       % (folder, "%s: %s" % (type(exc).__name__, exc)))
+            return None
+        if not os.path.isdir(folder):
+            self._warn("输出目录不是文件夹：\n%s\n\n"
+                       "请点输出目录旁的文件夹按钮，换一个已存在的文件夹。"
+                       % folder)
             return None
         lead = "图片" if png_mode else "PDF"
         self._set_busy(True, "正在生成手写%s（%d 题）…" % (lead, len(answers)))
@@ -4815,7 +4910,7 @@ def main(argv=None):
 
     # === ZTi 授权校验（由 激活系统/tools/install_to_host.py 插入，勿手改）===
     from zti_lic import require as _zti_require
-    _zti_require("ziti", ui="tk", argv=argv, app_version=APP_VERSION)
+    _zti_require("ziti", ui="tk", argv=argv, app_version="1.2")
     # === ZTi 授权校验结束 ===
     parser = argparse.ArgumentParser(
         prog="做题窗口.py",
