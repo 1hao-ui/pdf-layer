@@ -85,7 +85,7 @@ OUT_DIR = os.path.join(APP_BASE, "out")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
 DEFAULT_SIZE_PT = 12.4
 LINE_RATIO = 1.85
-APP_VERSION = "1.7"
+APP_VERSION = "1.9"
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
