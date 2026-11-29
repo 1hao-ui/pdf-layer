@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time as _time
 
 from . import activation, license as lic, machine
 from ._pubkey import PUBLIC_KEY
@@ -79,7 +80,7 @@ def _run_tk(status, app_version: str | None) -> bool:
     root.title("激活 · %s" % lic.product_display_name(status.product))
     root.resizable(False, False)
 
-    result = {"ok": False, "busy": False}
+    result = {"ok": False, "busy": False, "deadline": 0.0}
     machine_text = status.machine_code or machine.machine_code()
 
     sand = "#F6EDDD"
@@ -133,7 +134,8 @@ def _run_tk(status, app_version: str | None) -> bool:
             msg_var.set("请先输入卡密，或点「导入授权文件」。")
             return
         result["busy"] = True
-        msg_var.set("正在激活，请稍候…")
+        result["deadline"] = _time.time() + 20.0
+        msg_var.set("正在激活，请稍候（最多 20 秒）…")
         for widget in (card_entry, activate_btn, file_btn, copy_btn):
             widget.configure(state="disabled")
 
@@ -166,8 +168,17 @@ def _run_tk(status, app_version: str | None) -> bool:
 
     def _poll():
         if result["busy"]:
-            root.after(120, _poll)
-            return
+            if _time.time() > result.get("deadline", 0):
+                # 网络/杀软拦截可能让写入卡住；不能让界面永远转圈
+                result["busy"] = False
+                result["error"] = (
+                    "激活超时：授权文件可能被安全软件拦截，没有写进磁盘。\n"
+                    "请把软件目录加入杀毒/受控文件夹白名单后重试；\n"
+                    "或让作者生成离线授权文件，用「导入授权文件」安装。")
+                _console.debug_log("do_activate: timeout waiting for worker")
+            else:
+                root.after(120, _poll)
+                return
         if result["ok"]:
             serial = result.get("serial") or ""
             messagebox.showinfo("激活成功",

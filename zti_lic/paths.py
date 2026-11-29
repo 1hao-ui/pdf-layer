@@ -88,17 +88,24 @@ def _portable_fallback(filename: str) -> list[str]:
 def license_write_candidates() -> list[str]:
     """授权文件的**写入**位置，按优先级排列。
 
-    用户目录优先；用户目录不可写时退回 exe 同目录。
+    打包态：**exe 同目录优先**，用户目录兜底。
 
-    这个兜底不是锦上添花：某些安全软件（实测 McAfee，360/火绒同类行为）
-    会把未签名程序写 %LOCALAPPDATA% 判为可疑并静默拒绝（Access Denied），
-    却允许它写自己的安装目录。没有兜底的话，这类用户永远激活不了。
+    为什么改这个顺序（1.3.1）：
+    某些安全软件（McAfee / 360 / 火绒，以及部分 Windows 受控文件夹策略）
+    会拦截未签名程序写 %LOCALAPPDATA%\\ZTi。更糟的是，拦截方式不是立刻抛
+    Access Denied，而是让 tempfile.mkstemp 卡住几十秒——用户看到的就是
+    "点了激活一直转圈"。exe 同目录是程序自己的安装目录，通常放行；
+    授权本身有机器码绑定，放在这里也不会被别的电脑直接使用。
+
+    源码态仍写用户目录，避免污染工作区，单元测试也依赖这个行为。
     """
-    primary = os.path.join(appdata_dir(), LICENSE_FILENAME)
-    out = [primary]
-    for path in _portable_fallback(LICENSE_FILENAME):
-        if os.path.abspath(path) != os.path.abspath(primary):
-            out.append(path)
+    appdata = os.path.join(appdata_dir(), LICENSE_FILENAME)
+    if not is_frozen():
+        return [appdata]
+    portable = os.path.join(exe_dir(), LICENSE_FILENAME)
+    out = [portable]
+    if os.path.abspath(portable) != os.path.abspath(appdata):
+        out.append(appdata)
     return out
 
 
