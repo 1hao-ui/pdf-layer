@@ -144,6 +144,97 @@ def test_inline_keeps_page_count(tmp, spec):
     assert fitz.open(pdf).page_count == fitz.open(spec["source"]).page_count
 
 
+def test_answer_images(tmp, spec):
+    """图片输出：一页答案正好一张图，尺寸与原页一致。"""
+    out = os.path.join(tmp, "answers.png")
+    paths, _warns, cov = worksheet.render_answer_images(
+        spec, {"1": "解：由图可知电流为2A。", "2": "解：结果如上。"}, out)
+    assert len(paths) == 1, "同页两题应只出一张图，实际 %r" % (paths,)
+    assert os.path.abspath(paths[0]) == os.path.abspath(out)
+    with Image.open(paths[0]) as im:
+        assert im.width > 1000 and im.height > 1000, im.size
+    assert cov.get("image_pages") == [0], cov.get("image_pages")
+
+
+def test_answer_images_multipage(tmp, spec):
+    """多页答案：首张用原名，后续按 _2 / _3 续号，不覆盖第一张。"""
+    qs = [q for pg in spec["pages"] for q in pg["questions"]]
+    answers = {str(qs[0]["id"]): "解：第一页的答案。",
+               str(qs[-1]["id"]): "解：最后一页的答案。"}
+    out = os.path.join(tmp, "answers.png")
+    paths, _warns, cov = worksheet.render_answer_images(spec, answers, out)
+    assert len(paths) >= 2, "两页答案应出至少两张图，实际 %r" % (paths,)
+    names = [os.path.basename(p) for p in paths]
+    assert names[0] == "answers.png", names
+    assert names[1] == "answers_2.png", names
+    for path in paths:
+        assert os.path.exists(path) and os.path.getsize(path) > 1000
+    assert len(cov.get("image_pages") or []) == len(paths)
+
+
+def _make_phone_scan(pdf_path, png_path):
+    """造一页「手机做题 App 截图」式的扫描页（无文字层，渲染成 PNG）。
+
+    版式照用户实测的夸克扫描件：状态栏 + 标题栏（满宽）→ 题号短行 →
+    题干两行 → 整块机构简图 → 整片空白（答题区）→ 底部导航条。
+    """
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=841)
+    page.draw_line((18, 22), (577, 22), color=(0.55, 0.55, 0.55), width=1)
+    page.insert_text((26, 30), "2:10", fontname="china-s", fontsize=7)
+    page.insert_text((540, 30), "54", fontname="china-s", fontsize=7)
+    page.insert_text((22, 52), "<", fontname="china-s", fontsize=13)
+    page.insert_text((220, 52), "第5章点的复合运动作业", fontname="china-s",
+                     fontsize=11)
+    page.draw_line((22, 62), (573, 62), color=(0.92, 0.92, 0.92), width=0.8)
+    page.insert_text((44, 120), "11. 计算题", fontname="china-s", fontsize=9)
+    page.insert_text((44, 165), "在图a和b所示的两种机构中，已知O1O2=a=200mm，",
+                     fontname="china-s", fontsize=11)
+    page.insert_text((44, 185), "ω1 = 3 rad/s。求图示位置时杆O2A的角速度。",
+                     fontname="china-s", fontsize=11)
+    for dx in (0, 150):
+        page.draw_line((90 + dx, 400), (150 + dx, 230), width=1.4)
+        page.draw_line((90 + dx, 400), (180 + dx, 380), width=1.4)
+        page.draw_line((150 + dx, 230), (200 + dx, 250), width=1.4)
+        page.draw_line((95 + dx, 300), (145 + dx, 300), width=0.8)
+    page.insert_text((120, 430), "(a)", fontname="china-s", fontsize=9)
+    page.insert_text((270, 430), "(b)", fontname="china-s", fontsize=9)
+    page.draw_rect(fitz.Rect(28, 720, 567, 762), color=(0.7, 0.7, 0.7),
+                   fill=(0.97, 0.97, 0.97), width=0.8)
+    page.insert_text((40, 748), "上一题", fontname="china-s", fontsize=10)
+    page.insert_text((270, 748), "11/15 答题卡", fontname="china-s", fontsize=10)
+    page.insert_text((490, 748), "下一题", fontname="china-s", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+    d = fitz.open(pdf_path)
+    pix = d[0].get_pixmap(dpi=150, alpha=False)
+    pix.save(png_path)
+    d.close()
+
+
+def test_scan_page_layout(tmp):
+    """扫描页/手机截图：一页一题 + 一大片答题区。
+
+    旧版（≤1.6）用「首行缩进」找题号，把公式换行、图注、(a)(b) 标注全当新题，
+    一页切成 5~6 题、每题答题区只剩 1 行（用户实测 5 页变 28 题）。
+    """
+    src = os.path.join(tmp, "phone_scan.pdf")
+    png = os.path.join(tmp, "phone_scan.png")
+    _make_phone_scan(src, png)
+    spec = worksheet.analyze(png)
+    qs = [q for pg in spec["pages"] for q in pg["questions"]]
+    assert len(qs) == 1, "整页应只划出 1 题，实际 %d 题：%r" % (
+        len(qs), [[round(v, 1) for v in q["rect"]] for q in qs])
+    q = qs[0]
+    assert q["answer_lines"] >= 8, "答题区太小（%d 行）" % q["answer_lines"]
+    ans = q["answer_rect"]
+    assert ans[1] >= q["rect"][3] - 1.0, "答题区压到题目区：%r / %r" % (
+        ans, q["rect"])
+    assert ans[3] <= 748.0, "答题区越过底部导航条：%r" % (ans,)
+    assert q["rect"][3] >= 420.0, "题目区没有包含机构简图：%r" % (q["rect"],)
+    return spec
+
+
 def test_prompt_blank_budget(spec):
     """空白答题页模式下，提示词不应再被原页 1 行答题区限制。"""
     import ai_prompt
@@ -299,6 +390,12 @@ def main():
         print("[ok] 长答案：自动续页")
         test_inline_keeps_page_count(tmp, fig_spec)
         print("[ok] inline：页数不变")
+        test_answer_images(tmp, fig_spec)
+        print("[ok] 图片输出：单页答案正好一张 PNG")
+        test_answer_images_multipage(tmp, spec)
+        print("[ok] 图片输出：多页首张用原名、后续 _2 续号")
+        test_scan_page_layout(tmp)
+        print("[ok] 扫描页划区：整页 1 题 + 大片答题区，不压插图/导航条")
     print("全部通过")
 
 

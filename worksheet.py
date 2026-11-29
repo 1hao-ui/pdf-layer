@@ -119,6 +119,40 @@ SCAN_BLOCK_MERGE_MIN_PX = 6
 SCAN_CROP_PAD_PX = 8              # 题目区域裁剪向外扩的像素
 SCAN_MAX_QUESTIONS = 60
 
+# ---- 扫描页版面结构（v1.7）：行带 → 内容块 → 题块
+SCAN_BIN_MIN = 120                # 自适应二值化阈值下限（太暗会把纸纹算成墨迹）
+SCAN_BIN_MAX = 185                # 自适应二值化阈值上限（太亮会把扫描噪点算成墨迹）
+SCAN_MIN_BAND_FILL = 0.012        # 行带墨迹填充率下限（低于此值且窄 → 噪点）
+SCAN_MIN_BAND_W_RATIO = 0.012     # 行带最小宽度（图宽比例）
+SCAN_NOISE_MAX_W_RATIO = 0.12     # 噪点行最大宽度（超过它的稀疏行当插图/虚线保留）
+SCAN_RULE_MAX_H_RATIO = 0.42      # 横线最大高度（行高比例）
+SCAN_RULE_MIN_W_RATIO = 0.25      # 横线最小宽度（图宽比例）
+SCAN_GRAPHIC_H_RATIO = 2.4        # 行带高度 ≥ 行高×该值 → 图形块（插图）
+SCAN_HEADER_TOP_RATIO = 0.13      # 页眉区：页高顶部比例
+SCAN_HEADER_WIDTH_RATIO = 0.82    # 页眉特征：满宽（状态栏/标题栏）
+SCAN_HEADER_RULE_RATIO = 0.22     # 页眉特征：长下划线（表头的 ____）
+SCAN_FOOTER_TOP_RATIO = 0.55      # 页脚区：页高底部比例
+SCAN_FOOTER_GAP_RATIO = 3.2       # 页脚特征：上方空白 ≥ 行高×该值（正文行距远小于此）
+SCAN_FOOTER_MAX_BANDS = 3         # 页脚最多吃掉几条带（导航条+提示语+页码）
+SCAN_FOOTER_WIDTH_RATIO = 0.55    # 页脚特征：满宽（导航条/输入框）
+SCAN_FOOTER_NARROW_RATIO = 0.32   # 页脚特征：很窄（页码/提示语）
+SCAN_FOOTER_TALL_RATIO = 1.6      # 页脚特征：比正文行高（卡片式底栏）
+SCAN_FOOTER_RUN_RATIO = 0.50      # 页脚特征：满宽分隔线
+SCAN_TOKEN_SQUARE_RATIO = 0.82    # 宽/高 ≥ 该值 → 方块字形（汉字），不是题号
+SCAN_TOKEN_BASELINE_RATIO = 0.22  # 题号内部基线允许抖动（行高比例）
+SCAN_TOKEN_THIN_RATIO = 0.22      # 细字形宽度（( ) 、】这类）
+SCAN_TOKEN_PUNCT_RATIO = 0.45     # 标点高度（. 、 , 这类矮字形）
+SCAN_TOKEN_MAX_SPAN_RATIO = 3.8   # 题号总宽上限（行高比例）
+SCAN_ANCHOR_X_JITTER_RATIO = 1.4  # 题号左边界允许偏离正文左边界的量（行高比例）
+SCAN_SINGLE_ANCHOR_SHORT_RATIO = 0.62  # 只有一个题号时，该行必须够短
+SCAN_HEADING_MAX_W_RATIO = 0.42   # 标题式短行的最大宽度（正文宽比例）
+SCAN_HEADING_GAP_ABOVE_RATIO = 1.2   # 标题式短行上方空白（行高比例）
+SCAN_HEADING_GAP_BELOW_RATIO = 0.7   # 标题式短行下方空白（行高比例）
+SCAN_LINE_GAP_RATIO = 0.55        # 同一题内的换行间距上限（行高比例）
+SCAN_SECTION_GAP_RATIO = 6.0      # 无题号时：空白 ≥ 行高×该值 → 新题段
+SCAN_SECTION_GAP_PAGE_RATIO = 0.08  # 同上，页高比例下限
+SCAN_MERGE_INDENT_RATIO = 0.9     # 假锚点纠正：首行缩进超过该值 → 并回上一题
+
 # 表头/页脚识别
 IMG_HEADER_REGION = 0.15          # 页高顶部 15% 内才可能是表头
 IMG_HEADER_RUN_RATIO = 0.06       # 表头特征：有一条 ≥ 图宽×6% 的连续横线（下划线）
@@ -483,56 +517,70 @@ def _finalize_answer_regions(stubs, page_w, page_h, page_no, warnings,
     """给每个题目块定 answer_rect / answer_lines（就地修改 stubs）。
 
     规则：
-    · 默认「每题的自然答题区」= 本题下方到下一题（或页底/页脚）之间的空白；
-    · 若某题自然答题区 < MIN_ANSWER_H_PT（题目上下排布很紧，常见于扫描的
-      教材/试卷页：题干都在页顶、下面是整片空白），则改为「整页空白区按题
-      顺序从上往下分配」，这样答案不会压到下一题题干；
-    · obstacles（数字版 PDF 的插图矩形）参与避让：分配后再裁一次，答案不压图；
-    · answer_lines：区域内有识别到横线 → 横线条数；否则按高度估算。
+    · 自然答题区 = 本题下方到下一题（或页底/页脚）之间的空白；
+    · 连续几题都没有自然空间（标题式排布：题干都在页顶排成一堆、下面是
+      整片空白）时，这几题共用「最后一题下方」的空白并按题序均分。旧版是
+      「只要有一题空间不足就把整页空白按题数切」，于是一页 6 题每题只剩
+      1 行（用户实测：28 题全是 1 行答题区）；
+    · obstacles（数字版 PDF 的插图矩形）参与避让，答案不压图；
+    · answer_lines：区域内有横线 → 横线条数；否则按高度估算。
     """
     if not stubs:
         return stubs
     if content_right is None:
         content_right = page_w - 2.0
 
-    heights, tops = [], []
-    for s in stubs:
-        pad = s.get("pad", ANSWER_PAD_MIN_PT)
+    pads = [s.get("pad", ANSWER_PAD_MIN_PT) for s in stubs]
+    natural = []
+    for s, pad in zip(stubs, pads):
         top = s["rect"][3] + pad
-        bottom = s.get("limit", page_h)
-        if bottom <= top + 2.0:
-            heights.append(0.0)
-            tops.append(top)
-        else:
-            heights.append(bottom - top)
-            tops.append(top)
+        bottom = max(top, min(float(s.get("limit", page_h)), page_h - 1.0))
+        natural.append((top, bottom))
 
-    stacked = any(h < MIN_ANSWER_H_PT for h in heights)
-    regions = []
-    if stacked:
-        last = stubs[-1]
-        blank_top = last["rect"][3] + last.get("pad", ANSWER_PAD_MIN_PT)
-        blank_bottom = last.get("limit", page_h)
-        gap = STACK_GAP_PT if len(stubs) > 1 else 0.0
-        total = blank_bottom - blank_top - gap * (len(stubs) - 1)
-        each = total / float(len(stubs))
+    regions = [None] * len(stubs)
+    for i, (top, bottom) in enumerate(natural):
+        if bottom - top >= MIN_ANSWER_H_PT:
+            regions[i] = (top, bottom)
+
+    i = 0
+    n = len(stubs)
+    while i < n:
+        if regions[i] is not None:
+            i += 1
+            continue
+        # 本题下方没有自然空间：与后面第一道「有空间」的题共用那块空白。
+        # 典型版式是「题干都在页顶、答案写在最下面」——两题都只能共用
+        # 最后一题下面的空白，而不是把整页空白按题数切碎（旧版就切碎了）。
+        j = i + 1
+        while j < n and regions[j] is None:
+            j += 1
+        if j < n:
+            group = list(range(i, j + 1))
+        else:
+            group = list(range(i, n))
+            j = n - 1
+        count = len(group)
+        pool_top = natural[j][0]
+        pool_bottom = natural[j][1]
+        gap = STACK_GAP_PT if count > 1 else 0.0
+        total = pool_bottom - pool_top - gap * (count - 1)
+        each = max(4.0, total / float(count))
         if each < MIN_ANSWER_H_PT:
-            # 空白区实在太小：保住最小高度（不丢题），并提示
-            each = min(MIN_ANSWER_H_PT, max(4.0, total / float(len(stubs))))
-            warnings.append("第 %d 页答题空白区过小（%.0fpt），各题答题区按最小高度拆分"
-                            % (page_no + 1, max(0.0, total)))
-        for i in range(len(stubs)):
-            t = blank_top + i * (each + gap)
+            warnings.append(
+                "第 %d 页第 %d-%d 题答题空白不足（共 %.0fpt 分给 %d 题），"
+                "答题区只能压到最小高度，建议人工框选"
+                % (page_no + 1, i + 1, j + 1, max(0.0, total), count))
+        elif count > 1:
+            warnings.append(
+                "第 %d 页第 %d-%d 题上下排布很紧，答题区改为共用下方空白"
+                "并按题序均分" % (page_no + 1, i + 1, j + 1))
+        for k, idx in enumerate(group):
+            t = pool_top + k * (each + gap)
             b = t + each
             if obstacles:
                 t, b = _trim_region_to_obstacles(t, b, obstacles)
-            regions.append((t, b))
-        if len(stubs) > 1:
-            warnings.append(
-                "第 %d 页题目排布较紧，答题区改为按整页空白区顺序分配"
-                "（自上而下第 1..%d 题）" % (page_no + 1, len(stubs)))
-    else:
-        regions = [(tops[i], tops[i] + heights[i]) for i in range(len(stubs))]
+            regions[idx] = (t, b)
+        i = j + 1
 
     for i, s in enumerate(stubs):
         top, bottom = regions[i]
@@ -566,6 +614,50 @@ def _finalize_answer_regions(stubs, page_w, page_h, page_no, warnings,
         s["answer_lines"] = answer_lines
         s["_lines_detected"] = bool(cand)
     return stubs
+
+
+def reflow_answer_regions(spec, page=None):
+    """按当前 spec 里各题的 rect 重新分配答题区（手动改题块后调用）。
+
+    只改 ``answer_rect`` / ``answer_lines``，不动 ``rect`` / ``text``；
+    ``page`` 为 None 时重排全部页面，否则只重排该页（0 起）。
+    返回 warnings（答题区过小等提示）。
+    """
+    warnings = []
+    pages = (spec or {}).get("pages") or []
+    for idx, pg in enumerate(pages):
+        if page is not None and int(idx) != int(page):
+            continue
+        qs = pg.get("questions") or []
+        if not qs:
+            continue
+        qs.sort(key=lambda q: (q.get("rect") or [0.0, 0.0, 0.0, 0.0])[1])
+        page_w = float(pg.get("width_pt") or 595.0)
+        page_h = float(pg.get("height_pt") or 842.0)
+        bottom_margin = _clamp(page_h * ANSWER_BOTTOM_MARGIN_RATIO,
+                               ANSWER_BOTTOM_MARGIN_MIN,
+                               ANSWER_BOTTOM_MARGIN_MAX)
+        stubs = []
+        for i, q in enumerate(qs):
+            rect = _rect_key(q.get("rect") or [0.0, 0.0, page_w, page_h])
+            if i + 1 < len(qs):
+                nxt = (qs[i + 1].get("rect") or [0.0, page_h, 0.0, page_h])[1]
+                limit = float(nxt) - ANSWER_PAD_MIN_PT
+            else:
+                limit = page_h - bottom_margin
+            stubs.append({"rect": rect, "number": q.get("number"),
+                          "pad": ANSWER_PAD_MIN_PT,
+                          "limit": min(limit, page_h - 1.0)})
+        content_left = min(s["rect"][0] for s in stubs)
+        content_right = max(s["rect"][2] for s in stubs)
+        _finalize_answer_regions(stubs, page_w, page_h, int(idx), warnings,
+                                 lines_in=None, image_mode=True,
+                                 content_left=content_left,
+                                 content_right=content_right)
+        for q, s in zip(qs, stubs):
+            q["answer_rect"] = list(s["answer_rect"])
+            q["answer_lines"] = int(s["answer_lines"])
+    return warnings
 
 
 # ======================================================================
@@ -644,8 +736,19 @@ def _pdf_question_stubs(lines, page_w, page_h, page_no, warnings,
 
 
 # ======================================================================
-# 图片 / 扫描件：墨迹投影 + 连通域
+# 图片 / 扫描件：版面结构分析（v1.7）
 # ======================================================================
+# 旧版（≤1.6）用「首行缩进」找题目起始行。扫描件里公式换行、图注、插图里的
+# 标注、居中的编号说明都带缩进，于是一页会被切成 5~6 个「题」，答题区退化成
+# 每题 1 行（用户实测：5 页手机截图扫描件被划成 28 题、每题 1 行）。
+# 新版分三步：
+#   1) 行带：墨迹投影得到「文字行 / 横线 / 图形块」，先滤掉扫描噪点；
+#   2) 版面：贴边满宽的行带（手机状态栏、标题栏、带 ____ 的表头）与页脚里
+#      被大片空白隔开、形状不像正文的行带（导航条、页码、「请输入答案」）
+#      判为页面家具，不参与划区；
+#   3) 切题：行首「题号 token」（窄字形 + 分隔空白，可带 . 、 ) ））当锚点；
+#      没有锚点时用「大空白段」切段；两者都没有就整页一题（不是整页切碎）。
+# 阈值按 150dpi A4 扫描（1240×1753）标定，其它尺寸按页宽/行高等比换算。
 def _runs(flags):
     """连续 True 的区间列表 [(start, end_inclusive), ...]。"""
     out, start = [], None
@@ -661,7 +764,10 @@ def _runs(flags):
 
 
 def _scan_text_mask(gray):
-    """灰度图 → 去噪后的墨迹二值掩码（numpy bool）。"""
+    """灰度图 → 去噪后的墨迹二值掩码（numpy bool）。
+
+    保留给外部调试/旧调用；正式划区走 ``_scan_ink_bands()``（阈值自适应）。
+    """
     import numpy as np
     from scipy import ndimage as ndi
 
@@ -678,7 +784,7 @@ def _scan_text_mask(gray):
 
 
 def _max_row_run(sub_mask):
-    """子掩码里「某一行的最长连续墨迹长度」（用于识别表头下划线）。"""
+    """子掩码里「某一行的最长连续墨迹长度」（用于识别表头下划线/横线）。"""
     import numpy as np
 
     best = 0
@@ -693,13 +799,385 @@ def _max_row_run(sub_mask):
     return best
 
 
+def _scan_threshold(gray):
+    """整页 Otsu 阈值，夹到 [SCAN_BIN_MIN, SCAN_BIN_MAX]。
+
+    扫描件直方图是「大片 255 + 一小撮墨迹」，Otsu 常常顶到 254；不夹的话
+    纸纹/压缩噪点全被当成墨迹，行带碎成几百条。上限 185 能保住正常扫描的
+    浅色字，又不至于把 240 以上的纸噪吞进来。
+    """
+    import numpy as np
+
+    hist = np.bincount(np.asarray(gray, dtype=np.uint8).ravel(),
+                       minlength=256)
+    total = float(hist.sum())
+    if total <= 0:
+        return float(SCAN_TEXT_THRESHOLD)
+    idx = np.arange(256, dtype=np.float64)
+    omega = np.cumsum(hist) / total
+    mu = np.cumsum(hist * idx) / total
+    mu_t = mu[-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sigma = (mu_t * omega - mu) ** 2 / (omega * (1.0 - omega))
+    sigma[~np.isfinite(sigma)] = -1.0
+    return float(_clamp(float(np.argmax(sigma)), SCAN_BIN_MIN, SCAN_BIN_MAX))
+
+
+def _scan_ink_bands(gray, thr):
+    """灰度图 → (墨迹掩码, 行带列表)。
+
+    行带 = 竖直投影上连续有墨迹的一段，可能是文字行、横线或整块插图。
+    字段：top/bottom/left/right/h/w/fill/maxrun/mask/cols。
+    """
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    mask = np.asarray(gray, dtype=np.uint8) < thr
+    if not mask.any():
+        return mask, []
+    lab, n = ndi.label(mask, structure=np.ones((3, 3), dtype=int))
+    if n:
+        sizes = np.bincount(lab.ravel())
+        keep = np.zeros(sizes.shape[0], dtype=bool)
+        keep[1:] = sizes[1:] >= SCAN_MIN_COMPONENT_PX
+        mask = keep[lab]
+    w_px = int(mask.shape[1])
+    rows = mask.sum(axis=1)
+    row_thr = max(SCAN_ROW_THRESHOLD_MIN,
+                  int(round(w_px * SCAN_ROW_THRESHOLD_RATIO)))
+    bands = []
+    for s, e in _runs(rows >= row_thr):
+        if bands and s - bands[-1]["bottom"] <= SCAN_BAND_MERGE_GAP_PX:
+            bands[-1]["bottom"] = int(e)
+            continue
+        bands.append({"top": int(s), "bottom": int(e)})
+    out = []
+    for b in bands:
+        sub = mask[b["top"]:b["bottom"] + 1]
+        cols = sub.sum(axis=0)
+        xs = np.nonzero(cols > 0)[0]
+        if not len(xs):
+            continue
+        b.update({"left": int(xs[0]), "right": int(xs[-1]),
+                  "h": int(b["bottom"] - b["top"] + 1),
+                  "w": int(xs[-1] - xs[0]) + 1,
+                  "fill": float(sub.mean()),
+                  "maxrun": int(_max_row_run(sub)),
+                  "mask": sub, "cols": cols})
+        out.append(b)
+    return mask, out
+
+
+def _scan_line_height(bands):
+    """正文行高（px）：先取中位高，再剔除图形块后重取一次。"""
+    hs = [b["h"] for b in bands if b["h"] >= 3]
+    if not hs:
+        return 0.0
+    med = _median(hs)
+    hs2 = [h for h in hs if h <= max(8.0, med * SCAN_GRAPHIC_H_RATIO)]
+    return float(_median(hs2) or med)
+
+
+def _scan_band_kind(b, line_h, w_px):
+    """行带类型：text（正文行）/ rule（横线）/ graphic（插图块）。"""
+    if line_h <= 0:
+        return "text"
+    if b["h"] <= max(2.0, line_h * SCAN_RULE_MAX_H_RATIO) \
+            and b["w"] >= SCAN_RULE_MIN_W_RATIO * w_px:
+        return "rule"
+    if b["h"] >= line_h * SCAN_GRAPHIC_H_RATIO:
+        return "graphic"
+    return "text"
+
+
+def _scan_clean_bands(bands, line_h, w_px):
+    """滤掉扫描噪点行，并标注 kind。"""
+    out = []
+    min_w = max(8.0, w_px * SCAN_MIN_BAND_W_RATIO)
+    for b in bands:
+        if b["w"] < min_w:
+            continue
+        # 又窄又矮又疏的行基本是纸纹/噪点；满宽的虚线横线、成块的插图
+        # （哪怕笔画很细、填充率很低）都要保留
+        if b["fill"] < SCAN_MIN_BAND_FILL \
+                and b["w"] < SCAN_NOISE_MAX_W_RATIO * w_px \
+                and b["h"] < line_h * SCAN_GRAPHIC_H_RATIO:
+            continue
+        b["kind"] = _scan_band_kind(b, line_h, w_px)
+        out.append(b)
+    return out
+
+
+def _scan_lead_token(band, line_h):
+    """行首是不是「题号 token」——无 OCR 的形状判定，返回字典或 None。
+
+    判据（按 150dpi A4 标定）：
+    · 题号后面一定有一个「词间距」：行首第一个 ≥ 行高×0.5 的空白之前的那
+      几个字形就是 token；
+    · token 宽 ≤ 行高×3.8、字形数 ≤ 6（「4.2.1」「11.」「（3）」都够）；
+    · 每个字形都要有实体（≥ 行高×0.15，滤掉下标/油墨碎片被切出来的 1~3px
+      细条——旧版就栽在把「杆O₂A」的碎片当编号标点上）；
+    · token 里要有「编号标点」（宽 ≤ 行高×0.42 的窄字形：. 、 ) ）），或者
+      只有 1~2 个字形（「1」「12」）——用来把「The」「组合」这类正文词挡掉；
+    · 首字形宽度要在 0.2~0.9 行高之间（汉字/大写字母太宽，细竖线太窄）。
+    """
+    if line_h <= 0 or band.get("kind") != "text":
+        return None
+    runs = _runs(band["cols"] > 0)
+    if len(runs) < 2:
+        return None
+    import numpy as np
+
+    mask = band["mask"]
+    bh = float(band["h"])
+    glyphs = []
+    for x0, x1 in runs[:8]:
+        sub = mask[:, x0:x1 + 1]
+        rows = np.nonzero(sub.any(axis=1))[0]
+        if not len(rows):
+            continue
+        glyphs.append({"x0": int(x0), "x1": int(x1), "w": int(x1 - x0 + 1),
+                       "h": int(rows[-1] - rows[0] + 1),
+                       "bottom": int(rows[-1])})
+    if len(glyphs) < 2:
+        return None
+
+    def _is_han(g):
+        """方块字形 = 汉字（题号里不会有）：宽高比接近 1。
+
+        数字/标点是「窄高」的（宽 ≈ 0.5 高），汉字基本正方（宽 ≈ 高）。
+        """
+        return g["w"] >= g["h"] * SCAN_TOKEN_SQUARE_RATIO
+
+    g0 = glyphs[0]
+    if _is_han(g0):
+        return None
+    token = [g0]
+    max_gap = 0.0
+    for g in glyphs[1:]:
+        if _is_han(g):
+            break                       # 汉字：题号到此为止
+        gap = g["x0"] - token[-1]["x1"] - 1
+        # 内部字距（数字之间/「.」两侧）通常远小于题号后的空白
+        if gap > max(bh * 0.8, max_gap * 1.8):
+            break
+        if abs(g["bottom"] - g0["bottom"]) > bh * SCAN_TOKEN_BASELINE_RATIO:
+            break                       # 基线不一致：上标/下标
+        token.append(g)
+        max_gap = max(max_gap, float(gap))
+        if len(token) >= 6:
+            break
+    x0, x1 = token[0]["x0"], token[-1]["x1"]
+    span = x1 - x0 + 1
+    if span > bh * SCAN_TOKEN_MAX_SPAN_RATIO:
+        return None
+    # 编号特征：有标点（高度很矮的「.」「、」，或很细的「(」「)」），
+    # 或者只有 1~3 个矮字形（「1」「12」「4.2.1」）
+    punct = any(g["h"] <= bh * SCAN_TOKEN_PUNCT_RATIO
+                or g["w"] <= bh * SCAN_TOKEN_THIN_RATIO for g in token)
+    if not punct and len(token) > 3:
+        return None
+    if band["right"] - x1 < bh * 1.0:
+        return None                     # 只有半个编号、后面没题干
+    return {"x0": int(x0), "x1": int(x1), "span": int(span)}
+
+
+def _scan_graphic_adjacent(bands, line_h):
+    """图形块内部/紧贴图形下方的标注行（(a)、(b)、坐标数字）。
+
+    这些行也会被切成「窄字形 + 空白」的样子，但它们属于插图，不是题号。
+    """
+    graphics = [b for b in bands if b["kind"] == "graphic"]
+    out = set()
+    for i, b in enumerate(bands):
+        if b["kind"] != "text":
+            continue
+        for g in graphics:
+            overlap = min(b["right"], g["right"]) - max(b["left"], g["left"])
+            if overlap < 0.7 * b["w"]:
+                continue
+            if g["bottom"] - line_h <= b["top"] <= g["bottom"] + line_h * 4.0 \
+                    or g["top"] <= b["top"] <= g["bottom"]:
+                out.add(i)
+                break
+    return out
+
+
+
+def _scan_top_furniture(bands, line_h, w_px, h_px):
+    """页眉家具：页顶一段「满宽 / 带长下划线」的行带。
+
+    手机截图的状态栏、标题栏都是满宽且贴边；印刷页的「班级学号____」靠
+    下划线的长游程识别。遇到正常正文行就停，所以不会把第一题当页眉。
+    """
+    out = set()
+    limit = h_px * SCAN_HEADER_TOP_RATIO
+    prev_bottom = None
+    for i, b in enumerate(bands):
+        if b["top"] > limit:
+            break
+        if prev_bottom is not None and b["top"] - prev_bottom > line_h * 2.5:
+            break
+        wide = b["w"] >= SCAN_HEADER_WIDTH_RATIO * w_px
+        ruled = b["maxrun"] >= SCAN_HEADER_RULE_RATIO * w_px
+        if not (wide or ruled):
+            break
+        out.add(i)
+        prev_bottom = b["bottom"]
+    return out
+
+
+def _scan_bottom_furniture(bands, line_h, w_px, h_px, protected):
+    """页脚家具：底部「被大片空白隔开、形状不像正文」的尾段行带。
+
+    覆盖页码（很窄）、手机截图的底部导航条/输入框（满宽或比正文行高）、
+    页脚满宽分隔线。判据：
+    · 从最后一条带往上连续（最多 SCAN_FOOTER_MAX_BANDS 条）；
+    · 每条带上方都有 ≥ 行高×3.2 的空白（正文行距只有 0.3~0.8 行高）；
+    · 形状不像正文（满宽 / 很窄 / 比正文行高 / 满宽横线）；
+    · 带题号的行（protected）永远不算家具，遇到就停。
+    """
+    out = set()
+    for i in range(len(bands) - 1, -1, -1):
+        b = bands[i]
+        if len(out) >= SCAN_FOOTER_MAX_BANDS:
+            break
+        if b["top"] < SCAN_FOOTER_TOP_RATIO * h_px:
+            break
+        if i in protected:
+            break
+        gap_above = (b["top"] - bands[i - 1]["bottom"]) if i > 0 else b["top"]
+        if gap_above < line_h * SCAN_FOOTER_GAP_RATIO:
+            break
+        shaped = (b["w"] >= SCAN_FOOTER_WIDTH_RATIO * w_px
+                  or b["w"] <= SCAN_FOOTER_NARROW_RATIO * w_px
+                  or b["h"] >= line_h * SCAN_FOOTER_TALL_RATIO
+                  or b["maxrun"] >= SCAN_FOOTER_RUN_RATIO * w_px)
+        if not shaped:
+            break
+        out.add(i)
+    return out
+
+
+def _scan_section_starts(bands, line_h, h_px):
+    """没有题号锚点时：按「大空白」切段，每段当一题。
+
+    阈值比正文行距大得多（≥3 行高且 ≥ 5.5% 页高），只切「题干之间留了
+    整片答题空间」的版式；普通段落内的段间距不会触发。
+    """
+    gap_min = max(line_h * SCAN_SECTION_GAP_RATIO,
+                  h_px * SCAN_SECTION_GAP_PAGE_RATIO)
+    starts = [0]
+    for i in range(1, len(bands)):
+        if bands[i]["top"] - bands[i - 1]["bottom"] >= gap_min:
+            starts.append(i)
+    return starts
+
+
+def _scan_anchor_indices(bands, line_h, content_left, content_w):
+    """题号锚点：行首题号 token（同一左边界成簇）或「居左的孤短行」。
+
+    题号有两种排法：顶格（「1. 求…」）和首行缩进（「　　4.2.1 求…」），
+    不能只认顶格。做法是先收所有行首 token，再按左边界聚类——真正的
+    编号列表会在同一 x 上出现 ≥2 次，这是「题号」最硬的特征；
+    只有一个 token 时，要求该行「孤立（上方有空白）或很短」，否则宁可
+    整页一题也不乱切（旧版正是栽在「有缩进就当新题」）。
+    """
+    jitter = line_h * SCAN_ANCHOR_X_JITTER_RATIO
+    tokens = []
+    headings = []
+    graphic_adjacent = _scan_graphic_adjacent(bands, line_h)
+    for i, b in enumerate(bands):
+        if b["kind"] != "text" or i in graphic_adjacent:
+            continue
+        tk = _scan_lead_token(b, line_h)
+        if tk:
+            tokens.append((i, b["left"]))
+            continue
+        # 「11. 计算题」「一、选择题」这类居左短行：上下都有明显空白
+        if b["left"] <= content_left + jitter \
+                and b["w"] <= content_w * SCAN_HEADING_MAX_W_RATIO:
+            gap_above = (b["top"] - bands[i - 1]["bottom"]) if i > 0 else 1e9
+            gap_below = (bands[i + 1]["top"] - b["bottom"]
+                         if i + 1 < len(bands) else 1e9)
+            if gap_above >= line_h * SCAN_HEADING_GAP_ABOVE_RATIO \
+                    and gap_below >= line_h * SCAN_HEADING_GAP_BELOW_RATIO:
+                headings.append(i)
+
+    anchors = set(headings)
+    clusters = []
+    for i, x in tokens:
+        for c in clusters:
+            if abs(c["x"] - x) <= line_h * 0.5:
+                c["idx"].append(i)
+                break
+        else:
+            clusters.append({"x": x, "idx": [i]})
+
+    def _single_ok(idx):
+        b = bands[idx]
+        isolated = (idx == 0
+                    or b["top"] - bands[idx - 1]["bottom"] >= line_h * 1.1)
+        short = b["w"] <= content_w * SCAN_SINGLE_ANCHOR_SHORT_RATIO
+        return isolated and short
+
+    clusters.sort(key=lambda c: -len(c["idx"]))
+    if clusters and len(clusters[0]["idx"]) >= 2:
+        anchors.update(clusters[0]["idx"])      # 编号列表：同一左边界的题号
+        for c in clusters[1:]:
+            if _single_ok(c["idx"][0]):
+                anchors.add(c["idx"][0])
+    else:
+        for c in clusters:
+            if _single_ok(c["idx"][0]):
+                anchors.add(c["idx"][0])
+    return sorted(anchors)
+
+
+def _scan_question_blocks(bands, line_h, h_px, page_no, warnings):
+    """正文行带 → (题块列表, 正文左边界, 正文右边界)，单位 px。"""
+    if not bands:
+        return [], 0.0, 0.0
+    content_left = float(min(b["left"] for b in bands))
+    content_right = float(max(b["right"] for b in bands))
+    content_w = max(1.0, content_right - content_left)
+
+    anchor_idx = _scan_anchor_indices(bands, line_h, content_left, content_w)
+
+    if len(anchor_idx) == 1:
+        i = anchor_idx[0]
+        isolated = (i == 0
+                    or bands[i]["top"] - bands[i - 1]["bottom"] >= line_h * 1.1)
+        short = bands[i]["w"] <= content_w * SCAN_SINGLE_ANCHOR_SHORT_RATIO
+        if not (isolated or short):
+            anchor_idx = []      # 孤立证据不足：宁可整页一题，也不乱切
+
+    if anchor_idx:
+        starts = list(anchor_idx)
+        starts[0] = 0                    # 题号前的内容（页内小标题等）并入第一题
+    else:
+        starts = _scan_section_starts(bands, line_h, h_px)
+        if len(starts) > 1:
+            warnings.append("第 %d 页没有识别到题号锚点，按版面空白切成 %d 段"
+                            % (page_no + 1, len(starts)))
+
+    blocks = []
+    for k, s in enumerate(starts):
+        e = starts[k + 1] if k + 1 < len(starts) else len(bands)
+        seg = bands[s:e]
+        if seg:
+            blocks.append(list(seg))
+
+    return blocks, content_left, content_right
+
+
 def _image_blocks(img, page_w, page_h, dpi, page_no):
     """扫描页 → (question_blocks, footer_limit_pt, content_left_pt,
     content_right_pt, warnings)。
 
-    步骤：墨迹二值化 → 行投影成「文字行」→ 表头（顶部含长下划线）/页脚
-    （底部窄页码、满宽分隔线）排除 → 用首行缩进判断题目起始行、续行并入
-    同一题（无缩进时退回「行间距」分块）。
+    流程：自适应二值化 → 行带 → 噪点/横线/图形块分类 → 页眉页脚家具 →
+    题号锚点（或「大空白」）切题。返回的 blocks 带 rect（pt）、px（行带）、
+    limit（本题答题区下边界，pt）。
     """
     import numpy as np
 
@@ -709,146 +1187,70 @@ def _image_blocks(img, page_w, page_h, dpi, page_no):
     h_px, w_px = gray.shape
     if not h_px or not w_px:
         return [], page_h, 0.0, page_w, ["第 %d 页图片为空" % (page_no + 1)]
-    mask = _scan_text_mask(gray)
-    if not mask.any():
+    thr = _scan_threshold(gray)
+    mask, raw_bands = _scan_ink_bands(gray, thr)
+    if not mask.any() or not raw_bands:
         return [], page_h, 0.0, page_w, ["第 %d 页没有检测到墨迹（空白页？）"
                                          % (page_no + 1)]
-
-    rows = mask.sum(axis=1)
-    thr = max(SCAN_ROW_THRESHOLD_MIN,
-              int(round(w_px * SCAN_ROW_THRESHOLD_RATIO)))
-    bands = _runs(rows >= thr)
-    merged = []
-    for s, e in bands:
-        if merged and s - merged[-1][1] <= SCAN_BAND_MERGE_GAP_PX:
-            merged[-1] = (merged[-1][0], e)
-        else:
-            merged.append((s, e))
-
-    band_info = []
-    for s, e in merged:
-        sub = mask[s:e + 1]
-        cols = sub.sum(axis=0)
-        xs = np.nonzero(cols > 0)[0]
-        if not len(xs):
-            continue
-        x0, x1 = int(xs[0]), int(xs[-1])
-        # 每个字符/下划线都是一个连通域，去掉「太窄太小」的零散噪点行
-        if x1 - x0 < max(8, int(round(w_px * 0.01))):
-            continue
-        band_info.append({"top": s, "bottom": e, "left": x0, "right": x1,
-                          "maxrun": _max_row_run(sub)})
-    if not band_info:
-        return [], page_h, 0.0, page_w, ["第 %d 页墨迹太少，无法分块"
+    line_h = _scan_line_height(raw_bands)
+    bands = _scan_clean_bands(raw_bands, line_h, w_px)
+    # 横线（答题线/分隔线/表格线）不参与切题，否则会把一道题切成几段
+    body = [b for b in bands if b["kind"] != "rule"]
+    if not body:
+        return [], page_h, 0.0, page_w, ["第 %d 页只识别到横线/噪点"
                                          % (page_no + 1)]
 
-    # ---- 表头：页顶 15% 内、以「长下划线」为特征的第一组行 ----
-    header_end = -1
-    for i, b in enumerate(band_info):
-        if b["top"] > IMG_HEADER_REGION * h_px:
-            break
-        if b["maxrun"] >= IMG_HEADER_RUN_RATIO * w_px:
-            header_end = i
-            break
-    header = band_info[:header_end + 1]
-    rest = band_info[len(header):]
+    # 题号锚点先算一遍：页脚判断要保护带题号的行，别把最后一题当页码
+    text_lefts = [b["left"] for b in body if b["kind"] == "text"]
+    margin = _percentile(text_lefts, 10) if text_lefts else body[0]["left"]
+    jitter = line_h * SCAN_ANCHOR_X_JITTER_RATIO
+    protected = set()
+    for i, b in enumerate(body):
+        if _scan_lead_token(b, line_h) and b["left"] <= margin + jitter:
+            protected.add(i)
 
-    # ---- 页脚：页高 70% 以下 + （窄页码 或 满宽横线） ----
-    footer_ids = set()
-    for i, b in enumerate(rest):
-        if b["top"] <= IMG_FOOTER_REGION * h_px:
-            continue
-        width = b["right"] - b["left"]
-        if width < IMG_FOOTER_MAX_WIDTH * w_px \
-                or b["maxrun"] >= IMG_FOOTER_RUN_RATIO * w_px:
-            footer_ids.add(id(b))
-    footer = [b for b in rest if id(b) in footer_ids]
-    content = [b for b in rest if id(b) not in footer_ids]
+    top_ids = _scan_top_furniture(body, line_h, w_px, h_px)
+    bottom_ids = _scan_bottom_furniture(body, line_h, w_px, h_px, protected)
+    skip = top_ids | bottom_ids
+    content = [b for i, b in enumerate(body) if i not in skip]
     if not content:
-        return [], page_h, 0.0, page_w, \
-            ["第 %d 页只识别到表头/页脚，没有题目内容" % (page_no + 1)]
-    if header:
-        warnings.append("第 %d 页已排除表头区域（%d 行，含下划线/首行位置）"
-                        % (page_no + 1, len(header)))
+        return [], page_h, 0.0, page_w, ["第 %d 页只识别到页眉/页脚"
+                                         % (page_no + 1)]
+    if skip:
+        warnings.append(
+            "第 %d 页已排除页眉/页脚 %d 行（状态栏、标题栏、导航条、页码等）"
+            % (page_no + 1, len(skip)))
 
     scale_x = page_w / float(w_px)
     scale_y = page_h / float(h_px)
-    band_h_px = _median([b["bottom"] - b["top"] + 1 for b in content]) or 20.0
-    content_left = min(b["left"] for b in content)
-    content_right = max(b["right"] for b in content)
-
-    # ---- 题目起始行：左缩进明显大于正文左边界（换行续行不缩进） ----
-    body_left = _percentile([b["left"] for b in content],
-                            IMG_BODY_LEFT_PCT)
-    indent_min = max(6.0, band_h_px * IMG_INDENT_MIN_RATIO)
-    indent_max = band_h_px * IMG_INDENT_MAX_RATIO
-    start_idx = set()
-    for i, b in enumerate(content):
-        indent = b["left"] - body_left
-        if indent_min <= indent <= indent_max:
-            start_idx.add(i)
-
-    blocks = []
-    cur = None
-    for i, b in enumerate(content):
-        is_start = i in start_idx
-        if is_start:
-            if cur:
-                blocks.append(cur)
-            cur = [b]
-        elif cur is None:
-            # 首题之前零散的行（可能漏检的表头/分隔线）：忽略
-            continue
-        else:
-            gap = b["top"] - cur[-1]["bottom"]
-            if gap > max(SCAN_BLOCK_MERGE_MIN_PX,
-                         band_h_px * QUESTION_GROUP_GAP_RATIO):
-                blocks.append(cur)
-                cur = [b]
-            else:
-                cur.append(b)
-    if cur:
-        blocks.append(cur)
-
-    if not start_idx:
-        # 没有可用的缩进特征：退回「行间距」分块（样张 A 那种每题带横线的版式）
-        blocks, cur = [], [content[0]]
-        for b in content[1:]:
-            gap = b["top"] - cur[-1]["bottom"]
-            if gap <= max(SCAN_BLOCK_MERGE_MIN_PX,
-                          band_h_px * SCAN_BAND_MERGE_RATIO):
-                cur.append(b)
-            else:
-                blocks.append(cur)
-                cur = [b]
-        blocks.append(cur)
-
-    if len(blocks) > SCAN_MAX_QUESTIONS:
-        warnings.append("第 %d 页候选题块 %d 个，超过上限 %d，只取前 %d 个"
-                        % (page_no + 1, len(blocks), SCAN_MAX_QUESTIONS,
-                           SCAN_MAX_QUESTIONS))
-        blocks = blocks[:SCAN_MAX_QUESTIONS]
-
-    footer_top = min((b["top"] for b in footer), default=None)
+    footer_top_px = min((body[i]["top"] for i in bottom_ids), default=None)
     bottom_margin = _clamp(page_h * ANSWER_BOTTOM_MARGIN_RATIO,
                            ANSWER_BOTTOM_MARGIN_MIN, ANSWER_BOTTOM_MARGIN_MAX)
-    footer_limit = (footer_top * scale_y) if footer_top is not None \
-        else (page_h - bottom_margin)
+    footer_limit = (footer_top_px * scale_y if footer_top_px is not None
+                    else page_h - bottom_margin)
+
+    blocks, content_left_px, content_right_px = _scan_question_blocks(
+        content, line_h, h_px, page_no, warnings)
+
+    pad_pt = _clamp((line_h or 20.0) * scale_y * ANSWER_PAD_RATIO,
+                    ANSWER_PAD_MIN_PT, ANSWER_PAD_MAX_PT)
     blocks_out = []
-    for blk in blocks:
+    for i, blk in enumerate(blocks):
         rect = _rect_key([min(b["left"] for b in blk) * scale_x,
                           min(b["top"] for b in blk) * scale_y,
                           max(b["right"] for b in blk) * scale_x,
                           (max(b["bottom"] for b in blk) + 1) * scale_y])
-        blocks_out.append({"rect": rect, "px": blk})
-    return blocks_out, footer_limit, content_left * scale_x, \
-        content_right * scale_x, warnings
+        if i + 1 < len(blocks):
+            limit = min(b["top"] for b in blocks[i + 1]) * scale_y - pad_pt
+        else:
+            limit = footer_limit
+        blocks_out.append({"rect": rect, "px": blk, "limit": limit})
+    return blocks_out, footer_limit, content_left_px * scale_x, \
+        content_right_px * scale_x, warnings
 
 
 def _image_questions(img, page_w, page_h, dpi, page_no):
     """扫描/照片页 → 题目列表（text=None + 裁剪 PNG + 答题区）。"""
-    import numpy as np
-
     blocks, footer_limit, content_left, content_right, warnings = \
         _image_blocks(img, page_w, page_h, dpi, page_no)
     if not blocks:
@@ -857,7 +1259,6 @@ def _image_questions(img, page_w, page_h, dpi, page_no):
     w_px, h_px = rgb.size
     scale_x = page_w / float(w_px)
     scale_y = page_h / float(h_px)
-    pad_pt = ANSWER_PAD_MIN_PT
     # 宽/高比例按内容区算，避免扫描件四周留白不同
     band_heights_px = [b["bottom"] - b["top"] + 1
                        for blk in blocks for b in blk["px"]]
@@ -867,12 +1268,7 @@ def _image_questions(img, page_w, page_h, dpi, page_no):
     crop_pad_px = max(SCAN_CROP_PAD_PX, int(round(band_h_px * 0.5)))
 
     stubs = []
-    for i, blk in enumerate(blocks):
-        limit = footer_limit - pad_pt          # 最后一块：到页脚上方留白
-        pad_next = pad_pt
-        if i + 1 < len(blocks):
-            nxt = blocks[i + 1]
-            limit = nxt["rect"][1] - pad_next
+    for blk in blocks:
         # 题目区域裁剪：x 覆盖整行正文宽度，y 覆盖题目块（含跨行续行/插图）
         cy0 = int(_clamp(min(b["top"] for b in blk["px"]) - crop_pad_px,
                          0, h_px - 1))
@@ -889,7 +1285,7 @@ def _image_questions(img, page_w, page_h, dpi, page_no):
             "text": None,
             "number": "",
             "pad": pad_pt,
-            "limit": limit,
+            "limit": blk["limit"],
             "crop_png_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
         })
 
@@ -1007,7 +1403,7 @@ def _analyze_pdf(path, page=None, dpi=SCAN_DPI_DEFAULT):
                 questions, scan_warn = _image_questions(img, page_w, page_h,
                                                         dpi, idx)
                 page_warn.append(
-                    "第 %d 页没有文字层（扫描/图片页），已按像素投影分块；"
+                    "第 %d 页没有文字层（扫描/图片页），已按扫描版面分析分块；"
                     "question_text=null，请用 crop_png_base64 让 AI 读图或提供 OCR"
                     % (idx + 1))
                 page_warn.extend(scan_warn)
@@ -2278,6 +2674,53 @@ def render_answers(spec, answers, out_pdf=None, out_png=None, page_model=None,
     return pdf_path, warnings, coverage
 
 
+def render_answer_images(spec, answers, out_png, page_model=None,
+                         seed=20261118, jitter=1.0, answer_mode=None,
+                         preferred_sizes=None, ink=None, paper=None):
+    """把答案手写排进答题区并逐页导出图片（不写 PDF）。
+
+    与 render_answers 共用排版内核，区别是只出位图：单页有答案时正好
+    输出 out_png 一个文件；多页时按主名追加 _2、_3 …（第 1 页仍用
+    out_png 本身），方便直接发图 / 贴到聊天窗口。
+
+    参数同 render_answers（out_pdf 除外）。返回 (paths, warnings, coverage)；
+    paths 是实际写出的图片路径，coverage["image_pages"] 记录每张图对应
+    的源作业页下标（从 0 开始，空白页模式下同一源页可能重复）。
+    """
+    mode = _resolve_answer_mode(spec, answer_mode)
+    pm, pages_out, page_indices, warnings, coverage = _compose_answer_pages(
+        spec, answers, page_model=page_model, seed=seed, jitter=jitter,
+        answer_mode=mode, preferred_sizes=preferred_sizes, ink=ink,
+        paper=paper)
+    path0 = os.path.abspath(os.path.expanduser(os.path.expandvars(
+        str(out_png))))
+    stem, ext = os.path.splitext(path0)
+    ext = ext.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        ext = ".png"
+        path0 = stem + ext
+    folder = os.path.dirname(path0)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    paths = []
+    for i, page in enumerate(pages_out):
+        path = (path0 if i == 0
+                else "%s_%d%s" % (stem, i + 1, ext))
+        _, img = pm.render_page(page)
+        warnings.extend(list(getattr(page, "_warn", [])))
+        im = img.convert("RGB")
+        if ext in (".jpg", ".jpeg"):
+            im.save(path, quality=92)
+        else:
+            im.save(path)
+        paths.append(path)
+    coverage["image_pages"] = [int(x) for x in page_indices]
+    coverage["image_paths"] = list(paths)
+    warnings = _dedupe([w for w in warnings if w])
+    coverage["warnings"] = warnings
+    return paths, warnings, coverage
+
+
 def preview_pages(spec, answers, page_model=None, only_page=None,
                   seed=20261118, jitter=1.0, answer_mode=None,
                   preferred_sizes=None, ink=None, paper=None):
@@ -2354,11 +2797,11 @@ def save_spec(spec, path):
 
 __all__ = [
     "SPEC_VERSION", "QUESTION_RE", "analyze", "render_answers",
-    "preview_pages", "_compose_answer_pages",
+    "render_answer_images", "preview_pages", "_compose_answer_pages",
     "ANSWER_MODE_INLINE", "ANSWER_MODE_BLANK",
     "questions_brief", "collect_crops", "format_spec", "normalize_answers",
     "fit_answer_size", "estimate_line_count", "estimate_answer_height",
-    "estimate_answer_lines",
+    "estimate_answer_lines", "reflow_answer_regions",
     "humanize_answer", "semantic_breaks", "HARD_BREAK",
     "parse_question_number", "load_spec", "save_spec", "guess_kind",
 ]

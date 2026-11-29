@@ -17,8 +17,9 @@
     4. **实时叠加预览**：AI 作答 / 编辑答案后自动把手写效果叠到作业页上（纯内存，
        防抖 + 后台线程 + 按答案签名缓存），不导出 PDF 也能看到最终效果；预览支持
        滚轮缩放、拖拽平移、适合窗口；
-    5. 只有用户主动点「生成手写作答」才调用 worksheet.render_answers() 写 PDF；
-       输出目录与文件名可在界面自定义，默认 out/做题窗口_时间戳.pdf，
+    5. 只有用户主动点「生成手写作答」才写文件：输出格式可选 PDF 或图片
+       （PNG，按有答案的页逐页导出，单页就是一张图）；输出目录与文件名
+       可在界面自定义，默认 out/做题窗口_时间戳.pdf（图片则是 .png），
        也可点「另存为…」临时选位置。
 
 约束
@@ -32,6 +33,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
 import os
 import queue
@@ -54,6 +57,7 @@ from tkinter import font as tkfont         # noqa: E402
 from PIL import Image, ImageTk             # noqa: E402
 
 import worksheet                           # noqa: E402
+import worksheet_history                   # noqa: E402
 import page_model as PM                    # noqa: E402  （纸张尺寸/材质定义）
 
 try:                                       # 线性图标（缺模块时按钮退回纯文字）
@@ -81,6 +85,7 @@ OUT_DIR = os.path.join(APP_BASE, "out")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
 DEFAULT_SIZE_PT = 12.4
 LINE_RATIO = 1.85
+APP_VERSION = "1.7"
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
@@ -102,6 +107,12 @@ INK_PRESETS = (
     ("棕褐", (92, 64, 40)),
 )
 PAPER_FOLLOW_LABEL = "跟随作业页"
+
+
+def _union_rect(a, b):
+    """两个 [l, t, r, b] 的并集。"""
+    return [min(a[0], b[0]), min(a[1], b[1]),
+            max(a[2], b[2]), max(a[3], b[3])]
 
 
 def _hex(rgb):
@@ -531,11 +542,13 @@ class WorksheetWindow:
         self.current = None          # 当前题目索引（self.questions 下标）
         self.page = 0
         self.generated_path = None
+        self.generated_paths = []      # 图片模式：逐页导出的路径
+        self.generated_kind = None     # "pdf" / "png"
         self.preview_png_path = None
         self.last_coverage = None
         self.generated_mode = False
         self._generated_img = None
-        self._generated_page = 0       # 生成预览对应的输出 PDF 页（空白页模式会偏移）
+        self._generated_page = 0       # 生成预览对应的输出页（空白页模式会偏移）
         self._page_cache = {}
         self._preview_img = None
         self._preview_photo = None
@@ -551,6 +564,9 @@ class WorksheetWindow:
         self._beach = None
         self._more_anchor = None
         self._hint_after = None
+        self._ai_used = False           # 本次作业用过 AI 作答（历史里打标）
+        self._history_win = None        # 做题历史对话框
+        self._toolbar_compact = None    # 顶栏是否处于紧凑模式
 
         # ---- 实时叠加预览（纯内存，不落盘）----
         self.live_preview_on = True
@@ -573,17 +589,20 @@ class WorksheetWindow:
         self._sel_page = None        # 框选开始时所在页
         self._sel_item = None        # 画布上的橡皮筋矩形
         self._sel_label = None       # 尺寸标签
+        self._sel_kind = "answer"    # answer=框选答题区 / question=手动划题
+        self.manual_mode = False     # 手动划题：拖框新增一题
         # ---- 输出路径（会话内记忆；窗口启动不写任何配置文件）----
         self._outname_custom = False
+        self.out_format = "pdf"          # pdf / png（输出格式）
 
-        root.title("ZTi 智能做题助手 v1.6")
+        root.title("ZTi 智能做题助手 v%s" % APP_VERSION)
         _set_window_icon(root)
         self._setup_window_geometry()
         self._build_ui()
         self._apply_widget_colors()
         self._update_page_controls()
         self._update_status()
-        self.log("做题窗口就绪：打开作业页后自动划题；只有点「生成手写作答」才写 PDF。")
+        self.log("做题窗口就绪：打开作业页后自动划题；只有点「生成手写作答」才写文件（PDF / 图片）。")
         try:
             self._sea_after = self.root.after(240, self._sea_tick)
         except Exception:
@@ -783,9 +802,11 @@ class WorksheetWindow:
         ttk.Label(brand, text="ZTi 智能做题助手",
                   style=self._style("brand", "Brand.TLabel")).pack(side="left")
 
-        self._button(bar, "打开作业页", self._dlg_open_source,
-                     self._style("button", "TButton"),
-                     icon="open").pack(side="left", padx=(0, 8))
+        self.btn_open_source = self._button(
+            bar, "打开作业页", self._dlg_open_source,
+            self._style("button", "TButton"), icon="open")
+        self.btn_open_source.pack(side="left", padx=(0, 8))
+        self._tooltip(self.btn_open_source, "打开作业页（PDF / 图片）")
 
         nav = ttk.Frame(bar, style=self._style("toolbar", "Toolbar.TFrame"))
         nav.pack(side="left", padx=(2, 6))
@@ -808,9 +829,24 @@ class WorksheetWindow:
             style=self._style("toolbar_muted", "Toolbar.Muted.TLabel"))
         self.page_total_label.pack(side="left", padx=(6, 0))
 
-        self._button(bar, "自动划区", self.reanalyze,
-                     self._style("button", "TButton"),
-                     icon="scan").pack(side="left", padx=(8, 0))
+        self.btn_scan = self._button(bar, "自动划区", self.reanalyze,
+                                     self._style("button", "TButton"),
+                                     icon="scan")
+        self.btn_scan.pack(side="left", padx=(8, 0))
+        self._tooltip(self.btn_scan, "重新分析当前作业页的题目与答题区")
+        self.btn_library = self._button(
+            bar, "字库", self._open_fontlab,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="sliders", tone="muted", padding=(8, 4))
+        self.btn_library.pack(side="left", padx=(6, 0))
+        self._tooltip(self.btn_library, "字库：上传字体 / 补字 / 校准")
+        self.btn_history = self._button(
+            bar, "历史", self._dlg_history,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="history", tone="muted", padding=(8, 4))
+        self.btn_history.pack(side="left", padx=(6, 0))
+        self._tooltip(self.btn_history,
+                      "做题历史：回看已生成的作业，或载入答案继续改")
 
         right = ttk.Frame(bar, style=self._style("toolbar", "Toolbar.TFrame"))
         right.pack(side="right")
@@ -828,6 +864,31 @@ class WorksheetWindow:
             right, "AI 自动作答", self.ai_solve,
             self._style("button", "TButton"), icon="ai")
         self.btn_ai.pack(side="right")
+        self._tooltip(self.btn_ai, "AI 自动作答（需在「AI 设置」里配 Key）")
+        self._tooltip(self.btn_generate, "生成手写作答（Ctrl+Enter）")
+        bar.bind("<Configure>", self._on_toolbar_configure, add="+")
+
+    def _on_toolbar_configure(self, event):
+        """窄窗口把次要按钮收成图标，保证 AI / 生成两个主按钮不被挤掉。"""
+        if event.width < 600:
+            return
+        compact = event.width < 1460
+        if compact == self._toolbar_compact:
+            return
+        self._toolbar_compact = compact
+        for widget, full, short in (
+                (self.btn_open_source, " 打开作业页", " 打开"),
+                (self.btn_scan, " 自动划区", " 划区"),
+                (self.btn_library, " 字库", ""),
+                (getattr(self, "btn_history", None), " 历史", ""),
+                (self.btn_ai, " AI 自动作答", " AI"),
+                (self.btn_generate, " 生成手写作答", " 生成")):
+            if widget is None:
+                continue
+            try:
+                widget.configure(text=(full if not compact else short))
+            except Exception:
+                pass
 
     def _menu(self):
         fam = self.font_family or "Microsoft YaHei UI"
@@ -857,11 +918,22 @@ class WorksheetWindow:
         m.add_command(label="打开答案 JSON…", command=self._dlg_open_answers)
         m.add_command(label="保存答案 JSON…", command=self._dlg_save_answers)
         m.add_separator()
+        m.add_command(label="做题历史…", command=self._dlg_history)
+        m.add_separator()
         m.add_command(label="预览当前页", command=self.preview_current_page)
+        m.add_separator()
+        m.add_command(label="手动划题（拖框新增）",
+                      command=self._toggle_manual_from_menu)
+        m.add_command(label="合并到上一题", command=self.merge_question_up)
+        m.add_command(label="删除当前题", command=self.delete_question)
+        m.add_command(label="本页合并为一题", command=self.one_question_per_page)
         m.add_command(label="另存为…", command=self._dlg_generate)
         m.add_separator()
         m.add_command(label="扫描件题号…", command=self._dlg_numbers)
         m.add_command(label="AI 设置…", command=self._dlg_ai_settings)
+        m.add_separator()
+        m.add_command(label="上传字体…", command=self._upload_font)
+        m.add_command(label="字库工作台…", command=self._open_fontlab)
         m.add_separator()
         m.add_command(label="日志", command=self.toggle_log)
         m.add_command(label="快捷键与说明", command=self._show_help)
@@ -871,11 +943,14 @@ class WorksheetWindow:
         messagebox.showinfo(
             "快捷键与手势",
             "左键拖框　　　重设当前题答题区（勾选「框选答题区」时）\n"
+            "左键拖框　　　新增一题（勾选「手动划题」时）\n"
+            "菜单「更多」　合并到上一题 / 删除当前题 / 本页合并为一题\n"
             "右键/中键拖动 平移预览\n"
             "Esc　　　　　 取消正在拖的框\n"
             "滚轮　　　　　以光标为中心缩放\n"
             "双击　　　　　适合窗口\n"
             "Ctrl+Enter　　生成手写作答\n"
+            "更多菜单　　　做题历史（回看成品 / 载入续做）\n"
             "Ctrl+O　　　　打开作业页",
             parent=self.root)
 
@@ -1102,39 +1177,67 @@ class WorksheetWindow:
             bar, text="框选答题区", variable=self.var_select,
             command=self._on_select_toggle)
         self.select_check.pack(side="left", padx=(10, 0))
-        self._button(bar, "刷新", self._refresh_live_preview,
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="refresh", tone="muted", size=15,
-                     padding=(7, 3)).pack(side="left", padx=(6, 8))
-        self._button(bar, "", lambda: self._zoom_step(1.0 / 1.25),
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="minus", tone="muted", size=14,
-                     padding=(5, 3)).pack(side="left")
+        self.var_manual = tk.BooleanVar(value=False)
+        self.manual_check = ttk.Checkbutton(
+            bar, text="手动划题", variable=self.var_manual,
+            command=self._on_manual_toggle)
+        self.manual_check.pack(side="left", padx=(10, 0))
+        btn_refresh = self._button(
+            bar, "", self._refresh_live_preview,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="refresh", tone="muted", size=15, padding=(7, 3))
+        btn_refresh.pack(side="left", padx=(6, 8))
+        self._tooltip(btn_refresh, "刷新实时预览")
+        btn_minus = self._button(
+            bar, "", lambda: self._zoom_step(1.0 / 1.25),
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="minus", tone="muted", size=14, padding=(5, 3))
+        btn_minus.pack(side="left")
+        self._tooltip(btn_minus, "缩小")
         self.var_zoom = tk.StringVar(value="100%")
         ttk.Label(bar, textvariable=self.var_zoom, width=7, anchor="center",
                   style=self._style("card_label", "Card.TLabel")).pack(side="left")
-        self._button(bar, "", lambda: self._zoom_step(1.25),
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="plus", tone="muted", size=14,
-                     padding=(5, 3)).pack(side="left")
-        self._button(bar, "适合", self._zoom_fit,
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="fit", tone="muted", size=14,
-                     padding=(7, 3)).pack(side="left", padx=(4, 0))
+        btn_plus = self._button(
+            bar, "", lambda: self._zoom_step(1.25),
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="plus", tone="muted", size=14, padding=(5, 3))
+        btn_plus.pack(side="left")
+        self._tooltip(btn_plus, "放大")
+        btn_fit = self._button(bar, "", self._zoom_fit,
+                               self._style("ghost_button", "Ghost.TButton"),
+                               icon="fit", tone="muted", size=14,
+                               padding=(7, 3))
+        btn_fit.pack(side="left", padx=(4, 0))
+        self._tooltip(btn_fit, "适合窗口")
         ttk.Label(bar, text="左键拖框 · 右键拖动 · 滚轮缩放",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="right", padx=(8, 2))
         self._sync_zoom_label()
 
     def _build_editor(self, parent):
-        self.cur_label = ttk.Label(
-            parent, text="当前题：—",
-            style=self._style("card_muted", "Card.Muted.TLabel"))
-        self.cur_label.pack(anchor="w")
+        """右侧编辑区：三页签——作答 / 版面 / 输出。
 
-        text_row = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        text_row.pack(fill="both", expand=True, pady=(3, 5))
-        self.text_editor = tk.Text(text_row, height=5, wrap="word",
+        「作答」只留当前题、输入框和字号/对齐/笔色；笔色之外的新功能
+        （纸张/材质/横向/空白页/答题区）收进「版面」，输出路径收进「输出」，
+        输入框终于能占满高度。
+        """
+        self.editor_tabs = ttk.Notebook(parent)
+        self.editor_tabs.pack(fill="both", expand=True)
+        self.editor_tabs.bind("<<NotebookTabChanged>>",
+                              lambda e: self._hide_tooltips(), add="+")
+
+        # ---------------------------------------------------------- 作答
+        tab_write = ttk.Frame(self.editor_tabs, padding=(9, 8))
+        self._add_editor_tab(tab_write, "作答", "write")
+        self.cur_label = ttk.Label(
+            tab_write, text="当前题：—",
+            style=self._style("card_muted", "Card.Muted.TLabel"))
+        self.cur_label.pack(anchor="w", pady=(0, 3))
+
+        text_row = ttk.Frame(tab_write,
+                              style=self._style("card", "Card.TFrame"))
+        text_row.pack(fill="both", expand=True, pady=(0, 6))
+        self.text_editor = tk.Text(text_row, height=6, wrap="word",
                                    relief="flat", bd=0, highlightthickness=1,
                                    undo=True)
         self.text_editor.pack(side="left", fill="both", expand=True)
@@ -1145,33 +1248,33 @@ class WorksheetWindow:
         self.text_editor.bind("<<Modified>>", self._on_editor_modified)
         self.text_editor.bind("<FocusOut>", lambda e: self._commit_editor())
 
-        ctrl = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        ctrl.pack(fill="x")
-        ttk.Label(ctrl, text="字号",
+        style_row = ttk.Frame(tab_write,
+                              style=self._style("card", "Card.TFrame"))
+        style_row.pack(fill="x")
+        ttk.Label(style_row, text="字号",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="left")
         self.var_size = tk.StringVar(value="%.1f" % DEFAULT_SIZE_PT)
-        self.size_spin = ttk.Spinbox(ctrl, textvariable=self.var_size,
-                                     from_=8, to=30, increment=0.2, width=6,
+        self.size_spin = ttk.Spinbox(style_row, textvariable=self.var_size,
+                                     from_=8, to=30, increment=0.2, width=5,
                                      command=self._on_size_align_change)
         self.size_spin.pack(side="left", padx=(3, 12))
         self.size_spin.bind("<Return>", lambda e: self._on_size_align_change())
         self.size_spin.bind("<FocusOut>",
                             lambda e: self._on_size_align_change())
-        ttk.Label(ctrl, text="对齐",
+        ttk.Label(style_row, text="对齐",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="left")
         self.var_align = tk.StringVar(value="左对齐")
-        self.align_box = ttk.Combobox(ctrl, textvariable=self.var_align,
+        self.align_box = ttk.Combobox(style_row, textvariable=self.var_align,
                                       values=["左对齐", "居中", "右对齐"],
-                                      state="readonly", width=7)
+                                      state="readonly", width=6)
         self.align_box.pack(side="left", padx=(3, 0))
         self.align_box.bind("<<ComboboxSelected>>",
                             lambda e: self._on_size_align_change())
 
-        # ---- 笔色 / 纸张（字体颜色 + 空白答题页纸型）----
-        ink_row = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        ink_row.pack(fill="x", pady=(6, 0))
+        ink_row = ttk.Frame(tab_write, style=self._style("card", "Card.TFrame"))
+        ink_row.pack(fill="x", pady=(7, 0))
         ttk.Label(ink_row, text="笔色",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="left")
@@ -1187,20 +1290,69 @@ class WorksheetWindow:
                           highlightthickness=1,
                           highlightbackground=self.pal.get("border", "#E7D9C2"),
                           command=lambda v=rgb: self._on_ink_change(v))
-            b.pack(side="left", padx=(0, 3))
+            b.pack(side="left", padx=(0, 2))
             self._ink_chips[tuple(rgb)] = b
 
-        paper_row = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        paper_row.pack(fill="x", pady=(5, 0))
+        # ---------------------------------------------------------- 设置
+        tab_set = ttk.Frame(self.editor_tabs)
+        self._add_editor_tab(tab_set, "设置", "sliders")
+        sc = tk.Canvas(tab_set, highlightthickness=0, bd=0,
+                       bg=self.pal.get("card", "#FFFCF4"))
+        sbar = ttk.Scrollbar(tab_set, orient="vertical", command=sc.yview)
+        sc.configure(yscrollcommand=sbar.set)
+        sbar.pack(side="right", fill="y")
+        sc.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(sc, padding=(10, 9),
+                          style=self._style("card", "Card.TFrame"))
+        win = sc.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: sc.configure(scrollregion=sc.bbox("all")))
+        sc.bind("<Configure>",
+                lambda e: sc.itemconfigure(win, width=e.width))
+
+        def _wheel(ev):
+            try:
+                sc.yview_scroll(-2 if ev.delta > 0 else 2, "units")
+            except Exception:
+                pass
+
+        for _w in (sc, inner):
+            _w.bind("<MouseWheel>", _wheel)
+        self._settings_scroll = sc
+
+        # 字体 / 字库：只放两个图标按钮，说明走悬停
+        sec_font = self._editor_section(inner, "字体与字库", "write")
+        self.btn_upload = self._button(
+            sec_font, "", self._upload_font,
+            self._style("soft_button", "Soft.TButton"),
+            icon="image", tone="muted", size=19, padding=(11, 7))
+        self.btn_upload.pack(side="left")
+        self._tooltip(self.btn_upload, "上传字体（TTF / OTF / TTC）")
+        self.btn_fontlab = self._button(
+            sec_font, "", self._open_fontlab,
+            self._style("soft_button", "Soft.TButton"),
+            icon="sliders", tone="brand", size=19, padding=(11, 7))
+        self.btn_fontlab.pack(side="left", padx=(6, 0))
+        self._tooltip(self.btn_fontlab,
+                      "字库工作台：上传 / 补字 / 校准 / 生成")
+
+        # 纸张 / 材质：左边控件，右边纸张预览
+        sec_paper = self._editor_section(inner, "纸张与材质", "pdf")
+        body = ttk.Frame(sec_paper, style=self._style("card", "Card.TFrame"))
+        body.pack(fill="x")
+        ctrl = ttk.Frame(body, style=self._style("card", "Card.TFrame"))
+        ctrl.pack(side="left", fill="x", expand=True)
+        paper_row = ttk.Frame(ctrl, style=self._style("card", "Card.TFrame"))
+        paper_row.pack(fill="x")
         ttk.Label(paper_row, text="纸张",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="left")
         self.var_paper_size = tk.StringVar(value=PAPER_FOLLOW_LABEL)
         self.paper_size_box = ttk.Combobox(
             paper_row, textvariable=self.var_paper_size, state="readonly",
-            width=13, values=([PAPER_FOLLOW_LABEL]
-                              + [PM.paper_size_label(k)
-                                 for k in PM.PAPER_SIZE_ORDER]))
+            width=9, values=([PAPER_FOLLOW_LABEL]
+                             + [PM.paper_size_label(k)
+                                for k in PM.PAPER_SIZE_ORDER]))
         self.paper_size_box.pack(side="left", padx=(3, 4))
         self.paper_size_box.bind("<<ComboboxSelected>>",
                                  lambda e: self._on_paper_style_change())
@@ -1210,15 +1362,15 @@ class WorksheetWindow:
             command=self._on_paper_style_change)
         self.paper_land_check.pack(side="left")
 
-        mat_row = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        mat_row.pack(fill="x", pady=(4, 0))
+        mat_row = ttk.Frame(ctrl, style=self._style("card", "Card.TFrame"))
+        mat_row.pack(fill="x", pady=(5, 0))
         ttk.Label(mat_row, text="材质",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="left")
         mat_chips = ttk.Frame(mat_row, style=self._style("card", "Card.TFrame"))
         mat_chips.pack(side="left", fill="x", expand=True, padx=(3, 0))
         self._paper_chips = {}
-        for key in PM.PAPER_MATERIAL_ORDER:
+        for i, key in enumerate(PM.PAPER_MATERIAL_ORDER):
             spec = PM.PAPER_MATERIALS[key]
             b = tk.Button(mat_chips, text=spec["label"], bd=0, relief="flat",
                           cursor="hand2", padx=2, pady=3,
@@ -1229,71 +1381,291 @@ class WorksheetWindow:
                           highlightthickness=1,
                           highlightbackground=self.pal.get("border", "#E7D9C2"),
                           command=lambda k=key: self._on_paper_material(k))
-            b.pack(side="left", padx=(0, 3))
+            b.grid(row=i // 2, column=i % 2, sticky="ew",
+                   padx=(0 if i % 2 == 0 else 3, 0), pady=(0, 3))
             self._paper_chips[key] = b
-        self.paper_note = ttk.Label(
-            parent, text="", style=self._style("card_muted",
-                                              "Card.Muted.TLabel"),
-            wraplength=330)
-        self.paper_note.pack(anchor="w", pady=(2, 0))
-        self._update_style_chips()
-        self._sync_paper_controls()
-
-        # ---- 输出：目录 / 文件名（窄栏里用图标按钮省地方）----
-        out1 = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        out1.pack(fill="x", pady=(6, 0))
-        ttk.Label(out1, text="输出",
-                  style=self._style("card_muted", "Card.Muted.TLabel")
-                  ).pack(side="left")
-        self.var_outdir = tk.StringVar(value=OUT_DIR)
-        ttk.Entry(out1, textvariable=self.var_outdir).pack(
-            side="left", fill="x", expand=True, padx=(4, 4))
-        self._button(out1, "", self._dlg_choose_outdir,
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="open", tone="muted", size=15,
-                     padding=(5, 4)).pack(side="left")
-        out2 = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
-        out2.pack(fill="x", pady=(4, 0))
-        ttk.Label(out2, text="文件名",
-                  style=self._style("card_muted", "Card.Muted.TLabel")
-                  ).pack(side="left")
-        self.var_outname = tk.StringVar(value=self._stamped_name())
-        name_entry = ttk.Entry(out2, textvariable=self.var_outname)
-        name_entry.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        name_entry.bind("<KeyRelease>",
-                        lambda e: setattr(self, "_outname_custom", True))
-        self._button(out2, "", self._reset_outname,
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="refresh", tone="muted", size=14,
-                     padding=(5, 4)).pack(side="left")
-
-        # ---- 高级：答题区 / 空白页（收起来）----
-        adv = self._collapsible(parent, "高级")
-        ttk.Label(adv, text="在预览页上按住左键拖框，即可划定当前题的答题区；"
-                            "下面 4 个数值用于精确微调",
-                  style=self._style("card_muted", "Card.Muted.TLabel"),
-                  wraplength=520).pack(anchor="w", pady=(0, 3))
-        rect_row = ttk.Frame(adv, style=self._style("card", "Card.TFrame"))
-        rect_row.pack(fill="x")
-        ttk.Label(rect_row, text="答题区",
-                  style=self._style("card_muted", "Card.Muted.TLabel")
-                  ).pack(side="left")
-        self.var_rect = [tk.StringVar(value="") for _ in range(4)]
-        for i in range(4):
-            e = ttk.Entry(rect_row, textvariable=self.var_rect[i], width=6)
-            e.pack(side="left", padx=(3, 0))
-            e.bind("<Return>", lambda ev: self._apply_rect())
-        self._button(rect_row, "应用数值", self._apply_rect,
-                     self._style("ghost_button", "Ghost.TButton"),
-                     icon="check", tone="muted", size=14,
-                     padding=(6, 3)).pack(side="left", padx=(6, 0))
-        mode_row = ttk.Frame(adv, style=self._style("card", "Card.TFrame"))
-        mode_row.pack(fill="x", pady=(6, 0))
+        for col in range(2):
+            mat_chips.columnconfigure(col, weight=1)
+        mode_row = ttk.Frame(ctrl, style=self._style("card", "Card.TFrame"))
+        mode_row.pack(fill="x", pady=(4, 0))
         self.var_blank = tk.BooleanVar(value=False)
         ttk.Checkbutton(mode_row, text="答案写到新空白页",
                         variable=self.var_blank,
                         command=self._on_answer_mode_change).pack(side="left")
+
+        prev = ttk.Frame(body, style=self._style("card", "Card.TFrame"))
+        prev.pack(side="right", padx=(8, 0))
+        self._paper_prev = tk.Canvas(
+            prev, width=88, height=146, highlightthickness=0, bd=0,
+            bg=self.pal.get("card", "#FFFCF4"))
+        self._paper_prev.pack()
+        self.paper_note = ttk.Label(
+            prev, text="", wraplength=88, anchor="center", justify="center",
+            style=self._style("card_muted", "Card.Muted.TLabel"))
+        self.paper_note.pack(fill="x")
+
+        # 作答位置
+        sec_pos = self._editor_section(inner, "作答位置", "fit")
+        rect_grid = ttk.Frame(sec_pos, style=self._style("card", "Card.TFrame"))
+        rect_grid.pack(fill="x")
+        self.var_rect = [tk.StringVar(value="") for _ in range(4)]
+        for i, name in enumerate(("x0", "y0", "x1", "y1")):
+            ttk.Label(rect_grid, text=name,
+                      style=self._style("card_muted", "Card.Muted.TLabel")
+                      ).grid(row=0, column=i, sticky="w",
+                             padx=(0 if i == 0 else 3, 0))
+            e = ttk.Entry(rect_grid, textvariable=self.var_rect[i], width=5)
+            e.grid(row=1, column=i, sticky="w",
+                   padx=(0 if i == 0 else 3, 0), pady=(1, 0))
+            e.bind("<Return>", lambda ev: self._apply_rect())
+        self.btn_apply = self._button(
+            rect_grid, "", self._apply_rect,
+            self._style("soft_button", "Soft.TButton"),
+            icon="check", tone="brand", size=16, padding=(8, 6))
+        self.btn_apply.grid(row=1, column=4, sticky="w", padx=(8, 0))
+        self._tooltip(self.btn_apply, "把这四个数值应用到当前题")
+        ttk.Label(sec_pos, text="在预览页上左键拖框即可重设当前题答题区",
+                  style=self._style("card_muted", "Card.Muted.TLabel"),
+                  wraplength=230).pack(anchor="w", pady=(5, 0))
+
+        # 输出
+        sec_out = self._editor_section(inner, "输出", "out")
+        dir_row = ttk.Frame(sec_out, style=self._style("card", "Card.TFrame"))
+        dir_row.pack(fill="x")
+        self.var_outdir = tk.StringVar(value=OUT_DIR)
+        ttk.Entry(dir_row, textvariable=self.var_outdir).pack(
+            side="left", fill="x", expand=True, padx=(0, 4))
+        self.btn_dir = self._button(
+            dir_row, "", self._dlg_choose_outdir,
+            self._style("soft_button", "Soft.TButton"),
+            icon="open", tone="muted", size=15, padding=(6, 5))
+        self.btn_dir.pack(side="left", padx=(0, 3))
+        self._tooltip(self.btn_dir, "选择输出目录")
+        self.btn_open = self._button(
+            dir_row, "", self._open_outdir,
+            self._style("soft_button", "Soft.TButton"),
+            icon="out", tone="muted", size=15, padding=(6, 5))
+        self.btn_open.pack(side="left")
+        self._tooltip(self.btn_open, "在资源管理器中打开输出目录")
+        name_row = ttk.Frame(sec_out, style=self._style("card", "Card.TFrame"))
+        name_row.pack(fill="x", pady=(7, 0))
+        self.var_outname = tk.StringVar(value=self._stamped_name())
+        name_entry = ttk.Entry(name_row, textvariable=self.var_outname)
+        name_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        name_entry.bind("<KeyRelease>",
+                        lambda e: setattr(self, "_outname_custom", True))
+        self.btn_reset = self._button(
+            name_row, "", self._reset_outname,
+            self._style("soft_button", "Soft.TButton"),
+            icon="refresh", tone="muted", size=14, padding=(6, 5))
+        self.btn_reset.pack(side="left")
+        self._tooltip(self.btn_reset, "恢复默认文件名")
+
+        fmt_row = ttk.Frame(sec_out, style=self._style("card", "Card.TFrame"))
+        fmt_row.pack(fill="x", pady=(7, 0))
+        ttk.Label(fmt_row, text="格式",
+                  style=self._style("card_muted", "Card.Muted.TLabel")
+                  ).pack(side="left")
+        self.var_outfmt = tk.StringVar(value="PDF")
+        self.outfmt_box = ttk.Combobox(
+            fmt_row, textvariable=self.var_outfmt, state="readonly",
+            width=9, values=["PDF", "图片 PNG"])
+        self.outfmt_box.pack(side="left", padx=(3, 0))
+        self.outfmt_box.bind("<<ComboboxSelected>>",
+                             lambda e: self._on_out_format_change())
+        self.outfmt_note = ttk.Label(
+            sec_out, text="", wraplength=320,
+            style=self._style("card_muted", "Card.Muted.TLabel"))
+        self.outfmt_note.pack(anchor="w", pady=(3, 0))
+
+        self._update_style_chips()
         self._sync_paper_controls()
+        self._update_out_stats()
+        self._draw_paper_preview()
+
+    def _tooltip(self, widget, text, delay=380):
+        """鼠标悬停 0.38 秒在按钮下方弹一条小提示（图标按钮靠它说明）。"""
+        state = {"after": None, "tip": None}
+
+        def hide(_event=None):
+            if state["after"] is not None:
+                try:
+                    widget.after_cancel(state["after"])
+                except Exception:
+                    pass
+                state["after"] = None
+            if state["tip"] is not None:
+                try:
+                    state["tip"].destroy()
+                except Exception:
+                    pass
+                state["tip"] = None
+
+        def show():
+            state["after"] = None
+            if state["tip"] is not None:
+                return
+            try:
+                x = widget.winfo_rootx() + widget.winfo_width() // 2
+                y = widget.winfo_rooty() + widget.winfo_height() + 6
+            except Exception:
+                return
+            try:
+                tip = tk.Toplevel(widget)
+                tip.wm_overrideredirect(True)
+                tip.attributes("-topmost", True)
+                tk.Label(tip, text=text,
+                         bg=self.pal.get("text", "#322C24"),
+                         fg=self.pal.get("card", "#FFFCF4"),
+                         font=(self.font_family, 9),
+                         padx=8, pady=3).pack()
+                tip.update_idletasks()
+                tw = tip.winfo_reqwidth()
+                tip.geometry("+%d+%d" % (max(0, x - tw // 2), y))
+                state["tip"] = tip
+            except Exception:
+                state["tip"] = None
+
+        def enter(_event=None):
+            hide()
+            try:
+                state["after"] = widget.after(delay, show)
+            except Exception:
+                state["after"] = None
+
+        widget.bind("<Enter>", enter, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+        if not hasattr(self, "_tooltip_hiders"):
+            self._tooltip_hiders = []
+        self._tooltip_hiders.append(hide)
+        return widget
+
+    def _hide_tooltips(self):
+        for hide in list(getattr(self, "_tooltip_hiders", [])):
+            try:
+                hide()
+            except Exception:
+                pass
+
+    def _editor_section(self, parent, title, icon_name):
+        """带图标标题和分隔线的设置分组。"""
+        holder = ttk.Frame(parent, style=self._style("card", "Card.TFrame"))
+        holder.pack(fill="x", pady=(0, 13))
+        head = ttk.Frame(holder, style=self._style("card", "Card.TFrame"))
+        head.pack(fill="x")
+        icon = self._icon(icon_name, 15, "accent")
+        if icon is not None:
+            lab = tk.Label(head, image=icon, bd=0,
+                           bg=self.pal.get("card", "#FFFCF4"))
+            lab.image = icon
+            lab.pack(side="left", padx=(0, 4))
+        tk.Label(head, text=title, bd=0, anchor="w",
+                 bg=self.pal.get("card", "#FFFCF4"),
+                 fg=self.pal.get("text", "#322C24"),
+                 font=(self.font_family, 10, "bold")).pack(side="left")
+        ttk.Separator(holder, orient="horizontal").pack(fill="x",
+                                                        pady=(4, 6))
+        body = ttk.Frame(holder, style=self._style("card", "Card.TFrame"))
+        body.pack(fill="x")
+        return body
+
+    def _draw_paper_preview(self):
+        """版面页签右侧的小纸张：材质颜色 + 比例 + 一行说明。"""
+        c = getattr(self, "_paper_prev", None)
+        if c is None:
+            return
+        try:
+            c.delete("all")
+            W = int(c.cget("width"))
+            H = int(c.cget("height"))
+            card = self.pal.get("card", "#FFFCF4")
+            c.configure(bg=card)
+            blank = self._answer_mode() == worksheet.ANSWER_MODE_BLANK
+            land = bool(self.var_paper_land.get()) and self.paper_size != "auto"
+            spec = PM.PAPER_MATERIALS.get(self.paper_kind, {})
+            base = _hex(spec.get("base", (255, 253, 248)))
+            if not blank:
+                base = card
+            maxw, maxh = W - 18, H - 30
+            if land:
+                pw = maxw
+                ph = pw / 1.414
+                if ph > maxh:
+                    ph = maxh
+                    pw = ph * 1.414
+            else:
+                ph = maxh
+                pw = ph * 0.707
+                if pw > maxw:
+                    pw = maxw
+                    ph = pw / 0.707
+            x0 = (W - pw) / 2.0
+            y0 = 12
+            c.create_rectangle(x0, y0, x0 + pw, y0 + ph, fill=base,
+                               outline=self.pal.get("border", "#E7D9C2"))
+            ink = self.pal.get("faint", "#A99C86")
+            for i in range(4):
+                yy = y0 + 12 + i * 10
+                if yy > y0 + ph - 10:
+                    break
+                c.create_line(x0 + 7, yy, x0 + pw - 9, yy, fill=ink)
+        except Exception:
+            pass
+
+    def _update_out_stats(self):
+        try:
+            pages = len(self.spec.get("pages") or []) if self.spec else 0
+            self.stat_pages.set(str(pages) if pages else "—")
+            self.stat_questions.set(str(len(self.questions))
+                                    if self.questions else "—")
+            self.stat_filled.set(str(self._filled_count()))
+            if hasattr(self, "var_cta"):
+                self.var_cta.set("%s 页 · %s 题 · 已填 %s" % (
+                    self.stat_pages.get(), self.stat_questions.get(),
+                    self.stat_filled.get()))
+        except Exception:
+            pass
+
+    def _add_editor_tab(self, frame, label, icon_name):
+        kw = {"text": "  " + label, "compound": "left"}
+        icon = self._icon(icon_name, 16, "accent")
+        if icon is not None:
+            kw["image"] = icon
+        self.editor_tabs.add(frame, **kw)
+
+    def _upload_font(self):
+        """从答题界面直接上传现成字体文件（TTF/OTF/TTC）。"""
+        try:
+            import fontlab_gui
+        except Exception as exc:
+            self._warn("字库模块不可用，无法上传字体：%r" % (exc,))
+            return
+        try:
+            fontlab_gui.import_dialog(self.root, on_done=self._on_font_imported)
+        except Exception as exc:
+            self._warn("上传字体打不开：%r" % (exc,))
+
+    def _on_font_imported(self):
+        try:
+            self.log("字体已导入；新字库会出现在「我的字库」里。")
+            self._hint("字体已导入")
+        except Exception:
+            pass
+
+    def _open_fontlab(self):
+        try:
+            import fontlab_gui
+            fontlab_gui.open_window(self.root)
+        except Exception as exc:
+            self._warn("字库工作台打不开：%r" % (exc,))
+
+    def _open_outdir(self):
+        d = (self.var_outdir.get() or "").strip() or OUT_DIR
+        try:
+            os.startfile(os.path.abspath(d))
+        except Exception as exc:
+            self._warn("打不开输出目录：%r" % (exc,))
 
     def _collapsible(self, parent, title, open=False):
         """卡片内可折叠小节；返回内容容器。"""
@@ -1382,6 +1754,10 @@ class WorksheetWindow:
                    if (self.answers.get(q.get("id")) or "").strip())
 
     def _update_status(self):
+        try:
+            self._update_out_stats()
+        except Exception:
+            pass
         parts = []
         if self.source:
             parts.append(os.path.basename(self.source))
@@ -1417,7 +1793,10 @@ class WorksheetWindow:
             if self.spec:
                 total = max(1, len(self.spec.get("pages") or []))
                 blank = self._answer_mode() == worksheet.ANSWER_MODE_BLANK
-                if self.generated_mode and blank:
+                if self.generated_mode and self.generated_kind == "png":
+                    title = "生成预览 · 图片（%d 张，第 1 张）" % max(
+                        1, len(self.generated_paths))
+                elif self.generated_mode and blank:
                     title = ("生成预览 · 输出第 %d 页（空白答题页）"
                              % (int(getattr(self, "_generated_page", 0)) + 1))
                 elif self.generated_mode:
@@ -1513,9 +1892,16 @@ class WorksheetWindow:
             return False
         if numbers is None:
             numbers = self._parse_numbers()
-        elif isinstance(numbers, str):
-            numbers = [p.strip() for p in re.split(r"[,，;；\s]+", numbers)
-                       if p.strip()] or None
+        else:
+            try:
+                raw = (numbers if isinstance(numbers, str)
+                       else ",".join(str(x) for x in numbers))
+                self.var_numbers.set(raw)
+            except Exception:
+                pass
+            if isinstance(numbers, str):
+                numbers = [p.strip() for p in re.split(r"[,，;；\s]+", numbers)
+                           if p.strip()] or None
         self._set_busy(True, "正在分析版面：%s …" % os.path.basename(path))
         try:
             spec = worksheet.analyze(path, page=page, numbers=numbers)
@@ -1542,7 +1928,10 @@ class WorksheetWindow:
         self.answers = {}
         self.sizes = {}
         self.aligns = {}
+        self._ai_used = False
         self.generated_path = None
+        self.generated_paths = []
+        self.generated_kind = None
         self.preview_png_path = None
         self.generated_mode = False
         self._generated_img = None
@@ -1576,6 +1965,7 @@ class WorksheetWindow:
             self._warn("还没有打开作业页")
             return False
         old = []
+        was_ai = self._ai_used
         for q in self.questions:
             text = self.answers.get(q.get("id"))
             if text is not None:
@@ -1595,6 +1985,8 @@ class WorksheetWindow:
                 if num in by_num and (by_num[num] or "").strip():
                     self.answers[str(q.get("id"))] = by_num[num]
                     restored += 1
+            if restored and was_ai:
+                self._ai_used = True
             self._sync_editor_from_current()
             self._rebuild_question_views()
             self._update_status()
@@ -1892,16 +2284,18 @@ class WorksheetWindow:
             except Exception:
                 pass
         if not blank:
-            note = "纸张只用于「答案写到新空白页」；当前答案写回作业原页"
+            note = "写回作业原页"
         elif auto:
-            note = "跟随作业页尺寸，只替换纸张材质"
+            note = "跟随作业页"
         else:
-            note = "答案写在新插入的空白答题页（%s）" % PM.paper_size_label(
-                self.paper_size, self.paper_landscape)
+            note = "%s · %s" % (
+                PM.paper_size_label(self.paper_size, self.paper_landscape),
+                "横向" if self.paper_landscape else "纵向")
         try:
             self.paper_note.configure(text=note)
         except Exception:
             pass
+        self._draw_paper_preview()
 
     def _after_style_change(self, msg):
         """笔色 / 纸张变化：清掉已生成预览，按新样式重刷实时预览。"""
@@ -1910,6 +2304,8 @@ class WorksheetWindow:
         self._generated_img = None
         self._generated_page = 0
         self._invalidate_live()
+        self._update_out_stats()
+        self._draw_paper_preview()
         self.log(msg + "（预览已按新样式刷新）")
         self._redraw_canvas()
         self._update_status()
@@ -2321,6 +2717,12 @@ class WorksheetWindow:
     def _on_select_toggle(self):
         self.select_mode = bool(self.var_select.get())
         self._cancel_selection()
+        if self.select_mode and getattr(self, "manual_mode", False):
+            self.manual_mode = False
+            try:
+                self.var_manual.set(False)
+            except Exception:
+                pass
         try:
             self.canvas.configure(
                 cursor="crosshair" if self.select_mode else "")
@@ -2339,6 +2741,8 @@ class WorksheetWindow:
                 if idx != self.page:
                     self._goto_page(idx)
                 return
+        if self._start_manual_box(event):
+            return
         if self._start_box_select(event):
             return
         self._on_pan_start(event)
@@ -2420,6 +2824,7 @@ class WorksheetWindow:
         self._sel_cur = pt
         self._sel_px = (event.x, event.y)
         self._sel_page = int(self.page)
+        self._sel_kind = "answer"
         self._draw_selection()
         return True
 
@@ -2448,6 +2853,7 @@ class WorksheetWindow:
 
     def _finish_box_select(self, event=None):
         rect = self._selection_rect()
+        kind = getattr(self, "_sel_kind", "answer")
         moved = 0.0
         if event is not None and self._sel_px is not None:
             moved = max(abs(event.x - self._sel_px[0]),
@@ -2459,7 +2865,10 @@ class WorksheetWindow:
                 self._hint("框选太小：至少拖出 %.0f×%.0f pt，已取消。"
                            % (MIN_RECT_W_PT, MIN_RECT_H_PT))
             return
-        self._set_answer_rect(rect, source="鼠标框选")
+        if kind == "question":
+            self.add_manual_question(rect)
+        else:
+            self._set_answer_rect(rect, source="鼠标框选")
 
     def _selection_rect(self):
         if self._sel_start is None or self._sel_cur is None:
@@ -2526,6 +2935,249 @@ class WorksheetWindow:
             tx, ty, anchor="nw", text=label, fill=accent,
             font=(self.font_family, 9, "bold"))
 
+    # ------------------------------------------------------ 手动划题（v1.7）
+    def _on_manual_toggle(self):
+        """「手动划题」开关：开启后左键拖框＝新增一题（题目区）。"""
+        self.manual_mode = bool(self.var_manual.get())
+        if self.manual_mode and self.select_mode:
+            self.var_select.set(False)
+            self._on_select_toggle()
+        if self.manual_mode:
+            self._hint("手动划题：在页面上拖出题目范围，松开即新增一题；"
+                       "答题区自动排在下一题之前。", log=True)
+        else:
+            self._hint("已退出手动划题：左键拖动恢复为平移。", log=True)
+
+    def _toggle_manual_from_menu(self):
+        want = not bool(getattr(self, "manual_mode", False))
+        self.var_manual.set(want)
+        self._on_manual_toggle()
+
+    def _start_manual_box(self, event):
+        """手动划题模式下的左键按下：开始拉题目框。"""
+        if not getattr(self, "manual_mode", False):
+            return False
+        if not self.spec or self._busy:
+            return False
+        if self.generated_mode:
+            self._hint("生成预览下不能划题：点「预览当前页」返回实时预览。")
+            return False
+        img, mode = self._display_image()
+        if img is None or mode == "generated":
+            return False
+        cw, ch = self._canvas_size()
+        z, ox, oy = self._view_geom(img, cw, ch)
+        pt = self._screen_to_page(event.x, event.y, img, z, ox, oy)
+        if pt is None:
+            return False
+        try:
+            self.canvas.focus_set()
+        except Exception:
+            pass
+        self._sel_start = pt
+        self._sel_cur = pt
+        self._sel_px = (event.x, event.y)
+        self._sel_page = int(self.page)
+        self._sel_kind = "question"
+        self._draw_selection()
+        return True
+
+    def _full_question(self, brief):
+        if not brief:
+            return None
+        return self._full_by_id.get(str(brief.get("id")))
+
+    def _page_question_objs(self, page_idx):
+        pages = (self.spec or {}).get("pages") or []
+        if not (0 <= int(page_idx) < len(pages)):
+            return [], None
+        pg = pages[int(page_idx)]
+        qs = pg.get("questions") or []
+        qs.sort(key=lambda q: (q.get("rect") or [0, 0, 0, 0])[1])
+        return qs, pg
+
+    def _crop_question_png(self, page_idx, rect):
+        """按页面位图给手动划出的题块裁一张 PNG（AI 读图用）。"""
+        img = self._load_page_image(page_idx)
+        if img is None:
+            return None
+        pw, ph = self._page_dims(page_idx)
+        sx = img.width / max(1.0, pw)
+        sy = img.height / max(1.0, ph)
+        pad = 6
+        box = (max(0, int(rect[0] * sx) - pad),
+               max(0, int(rect[1] * sy) - pad),
+               min(img.width, int(rect[2] * sx) + pad),
+               min(img.height, int(rect[3] * sy) + pad))
+        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+            return None
+        buf = io.BytesIO()
+        img.crop(box).save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _next_free_number(self):
+        used = set()
+        for pg in (self.spec or {}).get("pages") or []:
+            for q in pg.get("questions") or []:
+                used.add(str(q.get("number") or "").strip())
+        n = 1
+        while str(n) in used:
+            n += 1
+        return str(n)
+
+    def _sync_after_manual(self, target, msg, keep_page=None):
+        """手动改完题块：重建题列表、重排答题区、选中目标题。"""
+        pages = (self.spec or {}).get("pages") or []
+        self._full_by_id = {}
+        for pg in pages:
+            for q in pg.get("questions") or []:
+                self._full_by_id[str(q.get("id"))] = q
+        self.questions = worksheet.questions_brief(self.spec)
+        self.current = None
+        target_id = str((target or {}).get("id") or "")
+        for i, b in enumerate(self.questions):
+            if target_id and str(b.get("id")) == target_id:
+                self.current = i
+                break
+        if self.current is None and keep_page is not None:
+            for i, b in enumerate(self.questions):
+                if int(b.get("page") or 0) == int(keep_page):
+                    self.current = i
+                    break
+        if self.current is None and self.questions:
+            self.current = 0
+        if self.current is not None:
+            self.page = int(self.questions[self.current].get("page") or 0)
+        self._cancel_selection()
+        self._invalidate_live()
+        self._rebuild_question_views()
+        self._sync_editor_from_current()
+        self._update_page_controls()
+        self._update_status()
+        self._redraw_canvas()
+        self._schedule_live_preview(True, 80)
+        self.log(msg)
+        self._hint(msg)
+
+    def add_manual_question(self, rect):
+        """手动框出的矩形 → 新增一题；答题区自动排到下一题之前。"""
+        page_idx = int(self.page)
+        qs, pg = self._page_question_objs(page_idx)
+        if pg is None:
+            self._hint("先打开作业页再划题。")
+            return False
+        pw, ph = self._page_dims(page_idx)
+        left, right = sorted((float(rect[0]), float(rect[2])))
+        top, bottom = sorted((float(rect[1]), float(rect[3])))
+        left = min(max(1.0, left), pw - 2.0)
+        right = min(max(right, left + MIN_RECT_W_PT), pw - 1.0)
+        top = min(max(1.0, top), ph - 2.0)
+        bottom = min(max(bottom, top + MIN_RECT_H_PT), ph - 1.0)
+        rect = [round(left, 1), round(top, 1), round(right, 1), round(bottom, 1)]
+        used = {str(q.get("id")) for p in (self.spec or {}).get("pages") or []
+                for q in p.get("questions") or []}
+        number = self._next_free_number()
+        qid, k = "Q" + number, 2
+        while qid in used:
+            qid = "Q%s_%d" % (number, k)
+            k += 1
+        q = {"id": qid, "number": number, "text": None,
+             "rect": list(rect),
+             "answer_rect": [rect[0], rect[3], rect[2],
+                             min(ph - 1.0, rect[3] + 48.0)],
+             "answer_lines": 2, "confidence": 0.45,
+             "crop_png_base64": self._crop_question_png(page_idx, rect),
+             "_manual": True}
+        qs.append(q)
+        worksheet.reflow_answer_regions(self.spec, page=page_idx)
+        self._sync_after_manual(
+            q, "手动新增第 %s 题（第 %d 页 %.0f×%.0f pt）"
+               % (number, page_idx + 1, right - left, bottom - top))
+        return True
+
+    def merge_question_up(self):
+        """把当前题并进同一页的上一题（题目区取并集，答题区重排）。"""
+        brief = self._selected_question()
+        q = self._full_question(brief)
+        if q is None:
+            self._hint("先选中要合并的题。")
+            return False
+        page_idx = int((brief or {}).get("page") or 0)
+        qs, pg = self._page_question_objs(page_idx)
+        pos = None
+        for i, item in enumerate(qs):
+            if item is q:
+                pos = i
+                break
+        if pos is None:
+            self._hint("没找到这道题，先刷新一下（自动划区）。")
+            return False
+        if pos == 0:
+            self._hint("本页第一题没有上一题可合并；可勾「手动划题」重新拖框，"
+                       "或用「本页合并为一题」。")
+            return False
+        prev = qs[pos - 1]
+        prev["rect"] = _union_rect(prev.get("rect") or [0, 0, 0, 0],
+                                   q.get("rect") or [0, 0, 0, 0])
+        prev_key, cur_key = str(prev.get("id")), str(q.get("id"))
+        if not (self.answers.get(prev_key) or "").strip():
+            if (self.answers.get(cur_key) or "").strip():
+                self.answers[prev_key] = self.answers.pop(cur_key)
+        else:
+            self.answers.pop(cur_key, None)
+        qs.remove(q)
+        worksheet.reflow_answer_regions(self.spec, page=page_idx)
+        self._sync_after_manual(prev, "已把第 %s 题合并到第 %s 题"
+                                % (q.get("number"), prev.get("number")))
+        return True
+
+    def delete_question(self):
+        """删掉当前题（只动本页题块，不影响原 PDF）。"""
+        brief = self._selected_question()
+        q = self._full_question(brief)
+        if q is None:
+            self._hint("先选中要删除的题。")
+            return False
+        page_idx = int((brief or {}).get("page") or 0)
+        qs, pg = self._page_question_objs(page_idx)
+        if q not in qs:
+            self._hint("没找到这道题，先刷新一下（自动划区）。")
+            return False
+        qs.remove(q)
+        self.answers.pop(str(q.get("id")), None)
+        worksheet.reflow_answer_regions(self.spec, page=page_idx)
+        self._sync_after_manual(None, "已删除第 %s 题（第 %d 页剩 %d 题）"
+                                % (q.get("number") or q.get("id"),
+                                   page_idx + 1, len(qs)), keep_page=page_idx)
+        return True
+
+    def one_question_per_page(self):
+        """把本页所有题块并成一题——自动划区切太碎时的一键兜底。"""
+        page_idx = int(self.page)
+        qs, pg = self._page_question_objs(page_idx)
+        if not qs:
+            self._hint("本页没有题目可合并。")
+            return False
+        if len(qs) == 1:
+            self._hint("本页已经是一题。")
+            return False
+        first = qs[0]
+        rect = list(first.get("rect") or [0, 0, 0, 0])
+        for q in qs[1:]:
+            rect = _union_rect(rect, q.get("rect") or rect)
+        first["rect"] = rect
+        first_key = str(first.get("id"))
+        for q in qs[1:]:
+            ans = self.answers.pop(str(q.get("id")), None)
+            if ans and not (self.answers.get(first_key) or "").strip():
+                self.answers[first_key] = ans
+        for q in qs[1:]:
+            pg["questions"].remove(q)
+        worksheet.reflow_answer_regions(self.spec, page=page_idx)
+        self._sync_after_manual(first, "第 %d 页已合并为 1 题（%d 题 → 1 题）"
+                                % (page_idx + 1, len(qs)))
+        return True
+
     def _view_geom(self, img, cw, ch, margin=24):
         """按当前 zoom / pan 计算 (z, ox, oy)。"""
         z_fit, _, _ = self._fit_image(img, cw, ch, margin)
@@ -2548,14 +3200,67 @@ class WorksheetWindow:
         return self._load_page_image(page_idx), "layout"
 
     # ------------------------------------------------------ 输出路径 / 文件名
+    def _out_fmt(self):
+        """当前输出格式：pdf（默认）/ png（逐页图片）。"""
+        try:
+            fmt = str(self.var_outfmt.get() or "").lower()
+        except Exception:
+            fmt = str(getattr(self, "out_format", "pdf")).lower()
+        return "png" if ("png" in fmt or "图片" in fmt) else "pdf"
+
+    def _out_ext(self):
+        return ".png" if self._out_fmt() == "png" else ".pdf"
+
+    def _on_out_format_change(self):
+        self.out_format = self._out_fmt()
+        ext = self._out_ext()
+        name = (self.var_outname.get() or "").strip()
+        if name:
+            root, cur = os.path.splitext(name)
+            if cur.lower() in (".pdf", ".png", ".jpg", ".jpeg"):
+                self.var_outname.set(root + ext)
+            else:
+                self.var_outname.set(name + ext)
+        self._sync_out_format_ui()
+        self.log("输出格式：%s" % ("图片 PNG" if ext == ".png" else "PDF"))
+
+    def _sync_out_format_ui(self):
+        """格式切换后同步提示文字和生成按钮的大图标。"""
+        png = self._out_fmt() == "png"
+        try:
+            self.outfmt_note.configure(
+                text=("按有答案的页逐页导出 PNG；只有一页答案时就是一张图，"
+                      "多页时文件名自动加 _2、_3。")
+                if png else
+                "PDF 保留作业原页，可用阅读器翻页、打印或提交作业平台。")
+        except Exception:
+            pass
+        name = "png" if png else "pdf"
+        if name != getattr(self, "_cta_icon_name", None):
+            self._cta_icon_name = name
+            lab = getattr(self, "_cta_icon_label", None)
+            if lab is not None:
+                img = self._icon(name, 54, "brand")
+                if img is not None:
+                    try:
+                        lab.configure(image=img)
+                        lab.image = img
+                    except Exception:
+                        pass
+
     def _stamped_name(self):
-        return "做题窗口_%s.pdf" % datetime.now().strftime("%Y%m%d_%H%M%S")
+        return "做题窗口_%s%s" % (datetime.now().strftime("%Y%m%d_%H%M%S"),
+                                  self._out_ext())
 
     def _compose_out_path(self):
         folder = (self.var_outdir.get() or "").strip() or OUT_DIR
         name = (self.var_outname.get() or "").strip() or self._stamped_name()
-        if not name.lower().endswith(".pdf"):
-            name += ".pdf"
+        ext = self._out_ext()
+        root, cur = os.path.splitext(name)
+        if cur.lower() in (".pdf", ".png", ".jpg", ".jpeg"):
+            name = root + ext
+        else:
+            name += ext
         folder = os.path.abspath(os.path.expanduser(os.path.expandvars(folder)))
         return os.path.join(folder, os.path.basename(name))
 
@@ -2701,7 +3406,11 @@ class WorksheetWindow:
                                outline=pal.get("border", "#E6E8EF"))
             self._draw_page_thumbs(c, cw, ch, ox)
             if mode == "generated":
-                if self._answer_mode() == worksheet.ANSWER_MODE_BLANK:
+                if self.generated_kind == "png":
+                    head = ("生成预览 · 图片 · %s（共 %d 张）"
+                            % (os.path.basename(self.generated_path or ""),
+                               max(1, len(self.generated_paths))))
+                elif self._answer_mode() == worksheet.ANSWER_MODE_BLANK:
                     head = ("生成预览 · 输出第 %d 页（空白答题页）· %s"
                             % (int(self._generated_page) + 1,
                                os.path.basename(self.generated_path or "")))
@@ -2899,8 +3608,9 @@ class WorksheetWindow:
     def _default_generate_path(self):
         os.makedirs(OUT_DIR, exist_ok=True)
         return os.path.join(OUT_DIR,
-                            "做题窗口_%s.pdf"
-                            % datetime.now().strftime("%Y%m%d_%H%M%S"))
+                            "做题窗口_%s%s"
+                            % (datetime.now().strftime("%Y%m%d_%H%M%S"),
+                               self._out_ext()))
 
     def _dlg_open_answers(self):
         try:
@@ -2934,13 +3644,20 @@ class WorksheetWindow:
         return llm_client, ai_prompt
 
     def _dlg_ai_settings(self):
-        """AI 模型设置：base_url / 模型名 / API Key（存 llm.json）。"""
+        """AI 模型设置：选服务商 → 填 API Key 即可（地址/模型自动带出）。"""
         try:
             llm_client, _ai_prompt = self._llm_modules()
         except Exception as e:
             self._warn("AI 模块不可用：%s" % e)
             return
         cfg = llm_client.config()
+        provs = llm_client.provider_list()
+        by_name = {p["name"]: p for p in provs}
+        names = [p["name"] for p in provs]
+        cur = llm_client.provider_by_id(cfg.get("provider") or "")
+        if not cur or cur.get("name") not in by_name:
+            cur = provs[0]
+
         top = tk.Toplevel(self.root)
         top.title("AI 模型设置")
         top.transient(self.root)
@@ -2951,26 +3668,55 @@ class WorksheetWindow:
             pass
         frm = ttk.Frame(top, padding=14)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="接口地址（OpenAI 兼容，DeepSeek 默认）").grid(
-            row=0, column=0, sticky="w", pady=(0, 2))
+
+        ttk.Label(frm, text="模型服务商（选一个，地址和模型自动填好）").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        var_prov = tk.StringVar(value=cur["name"])
+        prov_box = ttk.Combobox(frm, textvariable=var_prov, values=names,
+                                state="readonly", width=56)
+        prov_box.grid(row=1, column=0, columnspan=2, sticky="we", pady=(0, 8))
+
+        ttk.Label(frm, text="接口地址（一般不用改；自定义时才填，填到 /v1）").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(0, 2))
         var_base = tk.StringVar(value=cfg.get("base_url") or "")
-        ttk.Entry(frm, textvariable=var_base, width=52).grid(
-            row=1, column=0, sticky="we", pady=(0, 8))
-        ttk.Label(frm, text="模型名").grid(row=2, column=0, sticky="w",
-                                          pady=(0, 2))
-        var_model = tk.StringVar(value=cfg.get("model") or "")
-        ttk.Entry(frm, textvariable=var_model, width=52).grid(
-            row=3, column=0, sticky="we", pady=(0, 8))
-        ttk.Label(frm, text="API Key（保存到程序目录 llm.json，不要外传）").grid(
-            row=4, column=0, sticky="w", pady=(0, 2))
+        ttk.Entry(frm, textvariable=var_base, width=58).grid(
+            row=3, column=0, columnspan=2, sticky="we", pady=(0, 8))
+
+        ttk.Label(frm, text="API Key（只存本机 llm.json，别外传）").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        key_row = ttk.Frame(frm)
+        key_row.grid(row=5, column=0, columnspan=2, sticky="we", pady=(0, 8))
         var_key = tk.StringVar(value=cfg.get("api_key") or "")
-        ttk.Entry(frm, textvariable=var_key, width=52, show="*").grid(
-            row=5, column=0, sticky="we", pady=(0, 10))
-        ttk.Label(frm, text="本地 Ollama 可免 Key：http://127.0.0.1:11434/v1",
-                  style="Muted.TLabel").grid(row=6, column=0, sticky="w",
-                                             pady=(0, 8))
+        ttk.Entry(key_row, textvariable=var_key, width=44, show="*").pack(
+            side="left", fill="x", expand=True)
+        btn_key = ttk.Button(key_row, text="去哪拿 Key…", width=12,
+                             command=lambda: open_key())
+        btn_key.pack(side="left", padx=(6, 0))
+
+        ttk.Label(frm, text="模型（已按服务商选好；不对就点「获取模型」）").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        model_row = ttk.Frame(frm)
+        model_row.grid(row=7, column=0, columnspan=2, sticky="we", pady=(0, 8))
+        var_model = tk.StringVar(value=cfg.get("model") or "")
+        model_box = ttk.Combobox(model_row, textvariable=var_model, width=44,
+                                 values=list(cur.get("models") or []))
+        model_box.pack(side="left", fill="x", expand=True)
+        btn_models = ttk.Button(model_row, text="获取模型", width=10,
+                                command=lambda: fetch_models())
+        btn_models.pack(side="left", padx=(6, 0))
+
+        ttk.Label(frm, text="思考模式（正确率优先选「深度思考」，会慢一些）").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        think_labels = [lab for _k, lab in llm_client.THINKING_MODES]
+        think_by_label = {lab: k for k, lab in llm_client.THINKING_MODES}
+        var_think = tk.StringVar(value=llm_client.THINKING_LABELS.get(
+            cfg.get("thinking") or "auto", think_labels[1]))
+        ttk.Combobox(frm, textvariable=var_think, values=think_labels,
+                     state="readonly", width=56).grid(
+            row=9, column=0, columnspan=2, sticky="we", pady=(0, 8))
+
         limits = ttk.Frame(frm)
-        limits.grid(row=7, column=0, sticky="we", pady=(0, 8))
+        limits.grid(row=10, column=0, columnspan=2, sticky="we", pady=(0, 6))
         ttk.Label(limits, text="等待上限（秒）").pack(side="left")
         var_timeout = tk.StringVar(value="%.0f" % float(
             cfg.get("timeout") or 300))
@@ -2981,12 +3727,166 @@ class WorksheetWindow:
             cfg.get("max_tokens") or 8192)))
         ttk.Spinbox(limits, textvariable=var_tokens, from_=1024, to=32768,
                     increment=1024, width=8).pack(side="left", padx=(4, 0))
-        ttk.Label(frm, text="题多/难题时把等待上限和 tokens 调大，避免中途被截断",
-                  style="Muted.TLabel").grid(row=8, column=0, sticky="w")
+
+        status = ttk.Label(frm, text="", style="Muted.TLabel",
+                           wraplength=540, justify="left")
+        status.grid(row=11, column=0, columnspan=2, sticky="w", pady=(2, 0))
         btns = ttk.Frame(frm)
-        btns.grid(row=9, column=0, sticky="e", pady=(10, 0))
+        btns.grid(row=12, column=0, columnspan=2, sticky="e", pady=(10, 0))
+
+        def set_status(text, bad=False):
+            try:
+                status.configure(
+                    text=text,
+                    foreground=(self.pal.get("danger") or "#C0392B") if bad
+                    else (self.pal.get("muted") or "#6B7280"))
+            except Exception:
+                pass
+
+        def err_text(e):
+            hint = getattr(e, "hint", None)
+            return str(e) + (("\n建议：" + hint) if hint else "")
+
+        # ---- 异步执行：网络请求不能堵住界面 ----
+        q = queue.Queue()
+
+        def poll():
+            done = None
+            try:
+                done, val, err = q.get_nowait()
+            except queue.Empty:
+                pass
+            if done is not None:
+                try:
+                    if top.winfo_exists():
+                        done(val, err)
+                except Exception:
+                    pass
+            # 处理完一个结果也要继续排队，否则第二次点「测试连接」就没人收结果了
+            try:
+                if top.winfo_exists():
+                    top.after(100, poll)
+            except Exception:
+                pass
+
+        def run_async(work, done):
+            def runner():
+                try:
+                    q.put((done, work(), None))
+                except Exception as e:            # noqa: BLE001
+                    q.put((done, None, e))
+            threading.Thread(target=runner, daemon=True,
+                             name="ai-settings").start()
+
+        def open_key():
+            p = by_name.get(var_prov.get()) or {}
+            url = p.get("key_url") or ""
+            if not url:
+                messagebox.showinfo(
+                    "自定义服务商", "自定义服务商没有固定入口，\n"
+                    "去它的控制台复制 API Key 即可。", parent=top)
+                return
+            try:
+                import webbrowser
+                webbrowser.open(url)
+                set_status("已在浏览器打开 %s 的 Key 页面。" % p.get("name"))
+            except Exception as e:                # noqa: BLE001
+                set_status("打开浏览器失败：%s\n地址：%s" % (e, url), True)
+
+        def on_provider(_e=None):
+            p = by_name.get(var_prov.get())
+            if not p:
+                return
+            if p["id"] == "custom":
+                model_box.configure(values=[])
+                set_status("自定义：地址要填到 /v1（程序会自动补 "
+                           "/chat/completions），模型名照服务商文档填。")
+                return
+            var_base.set(p["base_url"])
+            vals = list(p.get("models") or [])
+            model_box.configure(values=vals)
+            if vals:
+                var_model.set(vals[0])
+            set_status("%s：去「去哪拿 Key…」复制 Key，粘贴到上面即可。"
+                       % p["name"])
+
+        def fetch_models():
+            base = var_base.get().strip()
+            key = var_key.get().strip()
+            if not key:
+                set_status("先填 API Key，再获取模型列表。", True)
+                return
+            btn_models.configure(state="disabled")
+            set_status("正在向服务商获取模型列表…")
+
+            def done(ids, err):
+                btn_models.configure(state="normal")
+                if err is not None:
+                    set_status("获取模型失败：" + err_text(err), True)
+                    return
+                model_box.configure(values=ids)
+                if var_model.get().strip() not in ids:
+                    var_model.set(ids[0])
+                set_status("共 %d 个模型，已选 %s；可下拉换一个。"
+                           % (len(ids), var_model.get()))
+
+            run_async(lambda: llm_client.list_models(base, key, timeout=20),
+                      done)
+
+        def test_conn():
+            base = var_base.get().strip()
+            key = var_key.get().strip()
+            mdl = var_model.get().strip()
+            if not key:
+                set_status("先填 API Key，再测试连接。", True)
+                return
+            if not mdl:
+                set_status("先选一个模型，再测试连接。", True)
+                return
+            try:
+                wait = min(45.0, max(10.0, float(var_timeout.get())))
+            except (TypeError, ValueError):
+                wait = 30.0
+            btn_test.configure(state="disabled")
+            t0 = time.monotonic()
+
+            def tick():
+                if btn_test.cget("state") != "disabled":
+                    return
+                try:
+                    set_status("正在测试：%s @ %s … 已等待 %d 秒（最长 %.0f 秒）"
+                               % (mdl, base, time.monotonic() - t0, wait))
+                    top.after(1000, tick)
+                except Exception:
+                    pass
+
+            tick()
+
+            def done(res, err):
+                btn_test.configure(state="normal")
+                if err is not None:
+                    set_status("连接失败：" + err_text(err), True)
+                    return
+                set_status("连接成功：%s 回复「%s」，耗时 %d ms。"
+                           % (res["model"], res["reply"] or "（空）",
+                              res["elapsed_ms"]))
+
+            run_async(lambda: llm_client.test_connection(
+                base, key, mdl, timeout=wait), done)
 
         def save():
+            base = var_base.get().strip()
+            key = var_key.get().strip()
+            mdl = var_model.get().strip()
+            if not base:
+                set_status("接口地址不能为空：选一个服务商即可自动填。", True)
+                return
+            if not key:
+                set_status("还没有填 API Key。", True)
+                return
+            if not mdl:
+                set_status("还没有模型名：点「获取模型」或手填。", True)
+                return
             try:
                 timeout = float(var_timeout.get())
                 max_tokens = int(var_tokens.get())
@@ -2995,22 +3895,33 @@ class WorksheetWindow:
                                      "等待上限要是秒数，最大输出要是整数 tokens",
                                      parent=top)
                 return
+            p = by_name.get(var_prov.get()) or {}
+            think = think_by_label.get(var_think.get(), "auto")
             try:
                 path = llm_client.save_config(
-                    var_base.get(), var_key.get(), var_model.get(),
-                    timeout=timeout, max_tokens=max_tokens)
-            except Exception as e:
+                    base, key, mdl, provider=p.get("id") or "custom",
+                    timeout=timeout, max_tokens=max_tokens, thinking=think)
+            except Exception as e:                # noqa: BLE001
                 messagebox.showerror("保存失败", str(e), parent=top)
                 return
-            self.log("AI 配置已保存：%s（等待 %.0f 秒 / 最多 %d tokens）"
-                     % (path, timeout, max_tokens))
+            self.log("AI 配置已保存：%s（%s / %s / %s / 等待 %.0f 秒 / "
+                     "最多 %d tokens）"
+                     % (path, p.get("name") or "自定义", mdl,
+                        llm_client.THINKING_LABELS.get(think, think),
+                        timeout, max_tokens))
             messagebox.showinfo("已保存", "AI 配置已保存到：\n%s" % path,
                                 parent=top)
             top.destroy()
 
+        prov_box.bind("<<ComboboxSelected>>", on_provider)
+        btn_test = ttk.Button(btns, text="测试连接", command=test_conn)
+        btn_test.pack(side="left", padx=4)
         ttk.Button(btns, text="保存", command=save, style="Accent.TButton").pack(
             side="left", padx=4)
         ttk.Button(btns, text="取消", command=top.destroy).pack(side="left")
+        set_status("%s：地址和模型已填好，只需粘贴 API Key。"
+                   % (cur.get("name") or "自定义"))
+        poll()                                    # 唯一的轮询循环，随窗口销毁结束
         top.grab_set()
         try:
             top.focus_force()
@@ -3034,7 +3945,7 @@ class WorksheetWindow:
             if messagebox.askyesno(
                     "还没有配置 AI 模型",
                     "没有检测到答题模型（API Key）。\n\n"
-                    "现在去配置吗？\n（DeepSeek/OpenAI 兼容接口；本地 Ollama 可免 Key）",
+                    "现在去配置吗？\n（选一个服务商，把 API Key 粘进去即可）",
                     parent=self.root):
                 self._dlg_ai_settings()
             return
@@ -3042,8 +3953,9 @@ class WorksheetWindow:
         self._ai_started = time.monotonic()
         self._ai_limit = float(cfg.get("timeout") or 300.0)
         self._set_busy(True, "AI 正在作答…（%s）" % cfg.get("model"))
-        self.log("AI 作答中：%s @ %s（等待上限 %.0f 秒，最多 %s tokens）"
-                 % (cfg.get("model"), cfg.get("base_url"), self._ai_limit,
+        self.log("AI 作答中：%s @ %s（%s / 等待上限 %.0f 秒，最多 %s tokens）"
+                 % (cfg.get("model"), cfg.get("base_url"),
+                    cfg.get("thinking_label") or "默认", self._ai_limit,
                     cfg.get("max_tokens")))
 
         import queue
@@ -3122,6 +4034,8 @@ class WorksheetWindow:
             if isinstance(text, str) and text.strip():
                 self.answers[str(qid)] = text
                 filled += 1
+        if filled:
+            self._ai_used = True
         self._rebuild_question_views()
         # 注意：不能走 select_question()——它会 _commit_editor()，
         # 把 AI 刚写入的当前题答案又用（旧的）空编辑器内容覆盖掉。
@@ -3150,17 +4064,28 @@ class WorksheetWindow:
             pass
 
     def _dlg_generate(self):
-        """「另存为…」：临时选位置，并把选择回填到界面输出设置。"""
+        """「另存为…」：按当前输出格式临时选位置，并把选择回填到界面。"""
         if not self.spec or not self.questions:
             self._warn("先打开作业页并自动划题。")
             return
+        png = self._out_fmt() == "png"
+        ext = ".png" if png else ".pdf"
+        name = (self.var_outname.get() or self._stamped_name())
+        root, cur = os.path.splitext(name)
+        if cur.lower() in (".pdf", ".png", ".jpg", ".jpeg"):
+            name = root + ext
+        else:
+            name += ext
         try:
             path = filedialog.asksaveasfilename(
-                parent=self.root, title="生成手写作答（另存 PDF）",
-                defaultextension=".pdf",
+                parent=self.root,
+                title=("生成手写作答（另存图片）" if png
+                       else "生成手写作答（另存 PDF）"),
+                defaultextension=ext,
                 initialdir=(self.var_outdir.get() or OUT_DIR),
-                initialfile=(self.var_outname.get() or self._stamped_name()),
-                filetypes=[("PDF", "*.pdf")])
+                initialfile=name,
+                filetypes=([("PNG 图片", "*.png")] if png
+                           else [("PDF", "*.pdf")]))
         except Exception:
             return
         if path:
@@ -3168,7 +4093,7 @@ class WorksheetWindow:
             self.var_outdir.set(os.path.dirname(path))
             self.var_outname.set(os.path.basename(path))
             self._outname_custom = True
-            self.generate(out_pdf=path)
+            self.generate(out_pdf=path, fmt=("png" if png else "pdf"))
 
     def _build_overrides(self, matched_ids):
         """按题目 id 给出字号/对齐覆盖：{qid: (size|None, align|None)}。"""
@@ -3188,8 +4113,8 @@ class WorksheetWindow:
                                       align if custom_align else None)
         return overrides
 
-    def generate(self, out_pdf=None, preview_png=None):
-        """用户主动生成手写作答：调用 worksheet.render_answers 写 PDF。"""
+    def generate(self, out_pdf=None, preview_png=None, fmt=None):
+        """用户主动生成手写作答：按输出格式写 PDF，或逐页导出图片。"""
         if self._busy:
             self.log("正在忙，稍后再点。")
             return None
@@ -3202,10 +4127,17 @@ class WorksheetWindow:
         if not answers:
             self._warn("还没有填写答案：先在右侧编辑框里写几题，再点生成。")
             return None
+        png_mode = str(fmt or self._out_fmt()).lower() == "png"
         if not out_pdf:
             out_pdf = self._default_generate_path()
         out_pdf = os.path.abspath(os.path.expanduser(os.path.expandvars(
             str(out_pdf))))
+        root, cur = os.path.splitext(out_pdf)
+        if png_mode:
+            if cur.lower() not in (".png", ".jpg", ".jpeg"):
+                out_pdf = root + ".png"
+        elif cur.lower() != ".pdf":
+            out_pdf = root + ".pdf"
         try:
             folder = os.path.dirname(out_pdf)
             if folder:
@@ -3213,74 +4145,645 @@ class WorksheetWindow:
         except Exception:
             self._warn("输出目录不可写：%s" % os.path.dirname(out_pdf))
             return None
-        self._set_busy(True, "正在生成手写作答（%d 题）…" % len(answers))
+        lead = "图片" if png_mode else "PDF"
+        self._set_busy(True, "正在生成手写%s（%d 题）…" % (lead, len(answers)))
+        image_paths = []
         try:
             overrides = self._build_overrides(set(answers))
             shim = (make_page_model_shim(overrides)
                     if overrides else None)
             mode = self._answer_mode()
-            pdf_path, warnings, coverage = worksheet.render_answers(
-                self.spec, answers, out_pdf=out_pdf, page_model=shim,
-                answer_mode=mode,
-                preferred_sizes=self.sizes, ink=tuple(self.ink_rgb),
-                paper=(self._paper_cfg()
-                       if mode == worksheet.ANSWER_MODE_BLANK else None))
+            paper = (self._paper_cfg()
+                     if mode == worksheet.ANSWER_MODE_BLANK else None)
+            if png_mode:
+                image_paths, warnings, coverage = \
+                    worksheet.render_answer_images(
+                        self.spec, answers, out_png=out_pdf, page_model=shim,
+                        answer_mode=mode, preferred_sizes=self.sizes,
+                        ink=tuple(self.ink_rgb), paper=paper)
+                generated = image_paths[0] if image_paths else out_pdf
+            else:
+                generated, warnings, coverage = worksheet.render_answers(
+                    self.spec, answers, out_pdf=out_pdf, page_model=shim,
+                    answer_mode=mode, preferred_sizes=self.sizes,
+                    ink=tuple(self.ink_rgb), paper=paper)
         except Exception:
             tb = traceback.format_exc()
             self._set_busy(False)
             self._warn("生成失败：\n" + tb)
             self._update_status()
             return None
-        self.generated_path = pdf_path or out_pdf
+        self.generated_path = generated or out_pdf
+        self.generated_paths = list(image_paths)
+        self.generated_kind = "png" if png_mode else "pdf"
+        if png_mode:
+            self.preview_png_path = None
         self.last_coverage = coverage
-        self.log("已生成 PDF：%s（%d/%d 题有答案，覆盖率 %.0f%%）"
-                 % (self.generated_path, coverage.get("answered", 0),
-                    coverage.get("questions", 0),
-                    100.0 * float(coverage.get("coverage") or 0.0)))
+        if png_mode:
+            self.log("已生成 %d 张图片（%d/%d 题有答案，覆盖率 %.0f%%）："
+                     % (len(image_paths), coverage.get("answered", 0),
+                        coverage.get("questions", 0),
+                        100.0 * float(coverage.get("coverage") or 0.0)))
+            for path in image_paths[:20]:
+                self.log("  " + path)
+        else:
+            self.log("已生成 PDF：%s（%d/%d 题有答案，覆盖率 %.0f%%）"
+                     % (self.generated_path, coverage.get("answered", 0),
+                        coverage.get("questions", 0),
+                        100.0 * float(coverage.get("coverage") or 0.0)))
         for src, outs in (coverage.get("blank_pages") or {}).items():
             self.log("空白答题页：第 %d 页作业 → 输出第 %s 页"
                      % (int(src) + 1,
                         "、".join(str(int(x) + 1) for x in outs)))
         for w in warnings[:20]:
             self.log("[warning] " + str(w))
-        # 预览：渲染 PDF 里「第一道有答案的题」所在页；空白答题页模式下
-        # 要换算成插入后的输出页号（源页后面多了空白页）。
+        self._record_history(answers, coverage)
         preview_page = self._first_answered_page(answers)
-        out_page = preview_page
-        blank_map = (coverage or {}).get("blank_pages") or {}
-        try:
-            outs = (blank_map.get(preview_page)
-                    or blank_map.get(str(preview_page)) or [])
-            if outs:
-                out_page = int(outs[0])
-        except Exception:
-            out_page = preview_page
         self.page = preview_page
-        self._generated_page = int(out_page)
-        try:
-            self._generated_img = self._render_pdf_page_image(
-                self.generated_path, out_page)
-        except Exception:
-            self._generated_img = None
-            self.log("[warning] 生成预览失败：\n" + traceback.format_exc())
-        # 另存一张预览 PNG（可选，便于分享/核对；这是用户主动生成后的产物）
-        if preview_png is None:
-            preview_png = os.path.splitext(self.generated_path)[0] + "_预览.png"
-        if preview_png and self._generated_img is not None:
+        self._generated_page = 0
+        if png_mode:
             try:
-                folder = os.path.dirname(os.path.abspath(preview_png))
-                if folder:
-                    os.makedirs(folder, exist_ok=True)
-                self._generated_img.save(preview_png)
-                self.preview_png_path = preview_png
-                self.log("预览 PNG：%s" % preview_png)
+                with Image.open(self.generated_path) as im:
+                    self._generated_img = im.convert("RGB")
             except Exception:
-                self.log("[warning] 预览 PNG 保存失败：\n" + traceback.format_exc())
+                self._generated_img = None
+                self.log("[warning] 图片预览失败：\n"
+                         + traceback.format_exc())
+        else:
+            # 预览：渲染 PDF 里「第一道有答案的题」所在页；空白答题页模式下
+            # 要换算成插入后的输出页号（源页后面多了空白页）。
+            out_page = preview_page
+            blank_map = (coverage or {}).get("blank_pages") or {}
+            try:
+                outs = (blank_map.get(preview_page)
+                        or blank_map.get(str(preview_page)) or [])
+                if outs:
+                    out_page = int(outs[0])
+            except Exception:
+                out_page = preview_page
+            self._generated_page = int(out_page)
+            try:
+                self._generated_img = self._render_pdf_page_image(
+                    self.generated_path, out_page)
+            except Exception:
+                self._generated_img = None
+                self.log("[warning] 生成预览失败：\n"
+                         + traceback.format_exc())
+            # 另存一张预览 PNG（可选，便于分享/核对；这是用户主动生成后的产物）
+            if preview_png is None:
+                preview_png = (os.path.splitext(self.generated_path)[0]
+                               + "_预览.png")
+            if preview_png and self._generated_img is not None:
+                try:
+                    folder = os.path.dirname(os.path.abspath(preview_png))
+                    if folder:
+                        os.makedirs(folder, exist_ok=True)
+                    self._generated_img.save(preview_png)
+                    self.preview_png_path = preview_png
+                    self.log("预览 PNG：%s" % preview_png)
+                except Exception:
+                    self.log("[warning] 预览 PNG 保存失败：\n"
+                             + traceback.format_exc())
         self.generated_mode = True
         self._set_busy(False)
         self._redraw_canvas()
         self._update_status()
         return self.generated_path
+
+
+    # ------------------------------------------------------------ 做题历史
+    def _history_load(self):
+        try:
+            return worksheet_history.load()
+        except Exception:
+            self.log("[warning] 读取做题历史失败：\n" + traceback.format_exc())
+            return []
+
+    def _dlg_history(self):
+        """做题历史：回看成品，或把某次的答案/样式载回界面继续改。"""
+        win = getattr(self, "_history_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    return
+            except Exception:
+                pass
+            self._history_win = None
+        top = tk.Toplevel(self.root)
+        self._history_win = top
+        top.title("做题历史")
+        top.transient(self.root)
+        top.configure(bg=self.pal.get("bg", "#F6EDDD"))
+        try:
+            top.minsize(660, 420)
+            top.geometry("880x560")
+        except Exception:
+            pass
+
+        wrap = ttk.Frame(top, padding=(14, 12))
+        wrap.pack(fill="both", expand=True)
+        head = ttk.Frame(wrap)
+        head.pack(fill="x")
+        ttk.Label(head, text="做题历史",
+                  style=self._style("brand", "Brand.TLabel")).pack(side="left")
+        self._hist_count = ttk.Label(
+            head, text="", style=self._style("muted", "Muted.TLabel"))
+        self._hist_count.pack(side="right")
+
+        filter_row = ttk.Frame(wrap)
+        filter_row.pack(fill="x", pady=(8, 6))
+        ttk.Label(filter_row, text="筛选",
+                  style=self._style("muted", "Muted.TLabel")).pack(side="left")
+        self._hist_filter = tk.StringVar(value="")
+        self._hist_search = ttk.Entry(filter_row,
+                                      textvariable=self._hist_filter)
+        self._hist_search.pack(side="left", fill="x", expand=True,
+                               padx=(6, 0))
+        self._hist_search.bind(
+            "<KeyRelease>", lambda e: self._history_refresh_list())
+
+        body = ttk.PanedWindow(wrap, orient="horizontal")
+        body.pack(fill="both", expand=True)
+
+        def _fit_history_sash(attempt=0):
+            """列表固定约 360 逻辑 px；窗口还没布局时重试几次。"""
+            try:
+                width = body.winfo_width()
+                if width <= 1:
+                    if attempt < 8:
+                        top.after(60, lambda: _fit_history_sash(attempt + 1))
+                    return
+                pos = int(min(max(300, 360 * max(1.0, float(self._dpi))),
+                              max(240, width * 0.46)))
+                body.sashpos(0, pos)
+            except Exception:
+                pass
+
+        top.after(60, _fit_history_sash)
+        left = ttk.Frame(body)
+        body.add(left, weight=1)
+        right = ttk.Frame(body)
+        body.add(right, weight=1)
+
+        list_frame = ttk.Frame(left)
+        list_frame.pack(fill="both", expand=True)
+        self._hist_list = tk.Listbox(
+            list_frame, bd=0, relief="flat", highlightthickness=1,
+            activestyle="none", exportselection=False,
+            font=(self.font_family, 10),
+            bg=self.pal.get("card", "#FFFCF4"),
+            fg=self.pal.get("text", "#322C24"),
+            selectbackground=self.pal.get("accent_soft", "#DBEFEE"),
+            selectforeground=self.pal.get("text", "#322C24"))
+        list_sb = ttk.Scrollbar(list_frame, orient="vertical",
+                                command=self._hist_list.yview)
+        self._hist_list.configure(yscrollcommand=list_sb.set)
+        list_sb.pack(side="right", fill="y")
+        self._hist_list.pack(side="left", fill="both", expand=True)
+        self._hist_list.bind("<<ListboxSelect>>",
+                             lambda e: self._history_show_selected())
+        self._hist_list.bind("<Double-Button-1>",
+                             lambda e: self._history_resume_selected())
+        self._hist_list.bind("<Return>",
+                             lambda e: self._history_resume_selected())
+        self._hist_list.bind("<Delete>",
+                             lambda e: self._history_delete_selected())
+
+        detail_frame = ttk.Frame(right)
+        detail_frame.pack(fill="both", expand=True, padx=(10, 0))
+        self._hist_detail = tk.Text(
+            detail_frame, wrap="word", bd=0, relief="flat",
+            highlightthickness=1, state="disabled", height=14,
+            padx=10, pady=8,
+            font=(self.font_family, 10),
+            bg=self.pal.get("card", "#FFFCF4"),
+            fg=self.pal.get("text", "#322C24"))
+        detail_sb = ttk.Scrollbar(detail_frame, orient="vertical",
+                                  command=self._hist_detail.yview)
+        self._hist_detail.configure(yscrollcommand=detail_sb.set)
+        detail_sb.pack(side="right", fill="y")
+        self._hist_detail.pack(side="left", fill="both", expand=True)
+
+        foot = ttk.Frame(wrap)
+        foot.pack(fill="x", pady=(10, 0))
+        self._hist_btn_resume = self._button(
+            foot, "载入并续做", self._history_resume_selected,
+            self._style("accent_button", "Accent.TButton"),
+            icon="history", tone="on_accent")
+        self._hist_btn_resume.pack(side="left")
+        self._hist_btn_open = self._button(
+            foot, "打开成品", self._history_open_selected,
+            self._style("button", "TButton"), icon="open")
+        self._hist_btn_open.pack(side="left", padx=(6, 0))
+        self._hist_btn_dir = self._button(
+            foot, "打开位置", self._history_open_dir_selected,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="out", tone="muted")
+        self._hist_btn_dir.pack(side="left", padx=(6, 0))
+        self._button(foot, "关闭", self._history_close,
+                     self._style("button", "TButton")).pack(side="right")
+        self._hist_btn_clear = self._button(
+            foot, "清空", self._history_clear,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="trash", tone="muted")
+        self._hist_btn_clear.pack(side="right", padx=(0, 6))
+        self._hist_btn_del = self._button(
+            foot, "删除", self._history_delete_selected,
+            self._style("ghost_button", "Ghost.TButton"),
+            icon="trash", tone="muted")
+        self._hist_btn_del.pack(side="right", padx=(0, 6))
+
+        self._hist_records = self._history_load()
+        self._hist_shown = []
+        top.bind("<Escape>", lambda e: self._history_close())
+        top.protocol("WM_DELETE_WINDOW", self._history_close)
+        self._history_refresh_list()
+        try:
+            top.focus_force()
+        except Exception:
+            pass
+
+    def _history_close(self):
+        top = getattr(self, "_history_win", None)
+        self._history_win = None
+        if top is not None:
+            try:
+                top.destroy()
+            except Exception:
+                pass
+
+    def _history_selected(self):
+        lb = getattr(self, "_hist_list", None)
+        if lb is None:
+            return None
+        try:
+            sel = lb.curselection()
+        except Exception:
+            return None
+        if not sel:
+            return None
+        index = int(sel[0])
+        shown = getattr(self, "_hist_shown", [])
+        return shown[index] if 0 <= index < len(shown) else None
+
+    def _history_refresh_list(self, select_id=None):
+        lb = getattr(self, "_hist_list", None)
+        if lb is None:
+            return
+        if select_id is None:
+            current = self._history_selected()
+            select_id = current.get("id") if current else None
+        query = ""
+        if getattr(self, "_hist_filter", None) is not None:
+            query = (self._hist_filter.get() or "").strip().lower()
+        shown = [rec for rec in getattr(self, "_hist_records", [])
+                 if not query or query in worksheet_history.search_blob(rec)]
+        try:
+            lb.delete(0, "end")
+            for rec in shown:
+                lb.insert("end", worksheet_history.summarize(rec))
+        except Exception:
+            pass
+        self._hist_shown = shown
+        index = None
+        for i, rec in enumerate(shown):
+            if select_id and str(rec.get("id")) == str(select_id):
+                index = i
+                break
+        if index is None and shown:
+            index = 0
+        if index is not None:
+            try:
+                lb.selection_set(index)
+                lb.activate(index)
+                lb.see(index)
+            except Exception:
+                pass
+        total = len(getattr(self, "_hist_records", []))
+        try:
+            self._hist_count.configure(
+                text=("%d / %d 条" % (len(shown), total)) if query
+                else ("共 %d 条" % total))
+        except Exception:
+            pass
+        self._history_show_selected()
+        self._history_sync_buttons()
+
+    def _history_show_selected(self):
+        widget = getattr(self, "_hist_detail", None)
+        if widget is None:
+            return
+        rec = self._history_selected()
+        if rec is None:
+            query = ""
+            if getattr(self, "_hist_filter", None) is not None:
+                query = (self._hist_filter.get() or "").strip()
+            if query and not getattr(self, "_hist_shown", []):
+                text = "没有匹配「%s」的记录。" % query
+            elif getattr(self, "_hist_records", []):
+                text = "选中左侧一条记录查看详情。"
+            else:
+                text = ("还没有做题记录。\n\n"
+                        "生成一次手写作答后会自动记在这里；\n"
+                        "之后可以回看成品，也可以「载入并续做」。")
+            self._history_set_detail(text)
+            return
+        text = worksheet_history.detail_text(rec)
+        missing = [p for p in worksheet_history.output_paths(rec)
+                   if p and not os.path.exists(p)]
+        if missing:
+            text += "\n\n⚠ 成品文件已不在原路径：\n" + "\n".join(missing[:3])
+        self._history_set_detail(text)
+
+    def _history_set_detail(self, text):
+        widget = getattr(self, "_hist_detail", None)
+        if widget is None:
+            return
+        try:
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _history_sync_buttons(self):
+        has = self._history_selected() is not None
+        for name in ("_hist_btn_resume", "_hist_btn_open",
+                     "_hist_btn_dir", "_hist_btn_del"):
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.configure(state="normal" if has else "disabled")
+            except Exception:
+                pass
+        widget = getattr(self, "_hist_btn_clear", None)
+        if widget is not None:
+            try:
+                widget.configure(
+                    state=("normal" if getattr(self, "_hist_records", [])
+                           else "disabled"))
+            except Exception:
+                pass
+
+    def _history_open_selected(self):
+        rec = self._history_selected()
+        if rec is None:
+            return
+        paths = [p for p in worksheet_history.output_paths(rec)
+                 if p and os.path.exists(p)]
+        if not paths:
+            self._warn("这条记录的成品文件不在了：\n"
+                       + ("\n".join(worksheet_history.output_paths(rec))
+                          or "（没有记录成品路径）"))
+            return
+        try:
+            os.startfile(paths[0])
+        except Exception as exc:
+            self._warn("打不开成品：%r" % (exc,))
+
+    def _history_open_dir_selected(self):
+        rec = self._history_selected()
+        if rec is None:
+            return
+        paths = worksheet_history.output_paths(rec)
+        folder = os.path.dirname(paths[0]) if paths else ""
+        if not folder or not os.path.isdir(folder):
+            self._warn("成品目录不存在：\n%s"
+                       % (folder or "（没有记录路径）"))
+            return
+        try:
+            os.startfile(folder)
+        except Exception as exc:
+            self._warn("打不开目录：%r" % (exc,))
+
+    def _history_delete_selected(self):
+        rec = self._history_selected()
+        if rec is None:
+            return
+        if not messagebox.askyesno(
+                "删除这条记录",
+                "只删除历史记录，不删除已生成的文件。\n\n%s\n\n确定删除？"
+                % worksheet_history.summarize(rec),
+                parent=getattr(self, "_history_win", None) or self.root):
+            return
+        try:
+            self._hist_records = worksheet_history.remove(rec.get("id"))
+        except Exception:
+            self._warn("删除历史记录失败：\n" + traceback.format_exc())
+            return
+        self._history_refresh_list()
+        self.log("已删除一条做题历史：%s"
+                 % worksheet_history.summarize(rec))
+
+    def _history_clear(self):
+        if not getattr(self, "_hist_records", []):
+            return
+        if not messagebox.askyesno(
+                "清空做题历史",
+                "清空全部 %d 条历史记录？\n（只删记录，不删除已生成的文件）"
+                % len(self._hist_records),
+                parent=getattr(self, "_history_win", None) or self.root):
+            return
+        try:
+            worksheet_history.clear()
+        except Exception:
+            self._warn("清空做题历史失败：\n" + traceback.format_exc())
+            return
+        self._hist_records = []
+        self._history_refresh_list()
+        self.log("做题历史已清空。")
+
+    def _history_resume_selected(self):
+        rec = self._history_selected()
+        if rec is None:
+            self._hint("先选中一条做题历史")
+            return
+        self._history_resume(rec)
+
+    def _history_resume(self, rec):
+        """重新打开作业页，把这次记录的答案/字号/笔色/纸张灌回界面。"""
+        win = getattr(self, "_history_win", None)
+        src = str(rec.get("source") or "")
+        src_ok = bool(src) and os.path.exists(src)
+        if not src_ok:
+            if not self.spec:
+                self._warn("作业页已不在原路径：\n%s\n\n"
+                           "先把这份作业页打开，再载入这次答案。"
+                           % (src or "（记录里没有作业页路径）"))
+                return
+            if not messagebox.askyesno(
+                    "作业页不在原路径",
+                    "原作业页找不到：\n%s\n\n"
+                    "要把这次答案套到当前打开的作业页吗？\n（按题号匹配）"
+                    % src,
+                    parent=win or self.root):
+                return
+        else:
+            current = os.path.abspath(self.source) if self.source else ""
+            if (not self.spec
+                    or os.path.normcase(current)
+                    != os.path.normcase(os.path.abspath(src))):
+                if not self.load_source(src,
+                                        numbers=(rec.get("numbers") or None)):
+                    return
+        filled = self._history_apply_answers(rec)
+        self._history_apply_style(rec)
+        self._rebuild_question_views()
+        self._sync_editor_from_current()
+        self._update_out_stats()
+        self._update_status()
+        self._invalidate_live()
+        self._schedule_live_preview(True, 80)
+        if win is not None:
+            self._history_close()
+        if filled <= 0:
+            self._warn("这次历史记录里的答案没有匹配到当前作业页的题号"
+                       "（当前 %d 题）。" % len(self.questions))
+        else:
+            self.log("已载入做题历史：%s（%d 题有答案）"
+                     % (os.path.basename(src or self.source or "当前作业页"),
+                        filled))
+            self._hint("已载入历史记录：%d 题有答案，修改后可重新生成"
+                       % filled, log=True)
+
+    def _history_apply_answers(self, rec):
+        """把历史里的答案/字号/对齐按题号（或 id）映射到当前版面。"""
+        try:
+            matches, _warn, _unmatched, _missing = \
+                worksheet.normalize_answers(rec.get("answers") or {},
+                                            self._questions_full())
+        except Exception:
+            matches = {}
+        self.answers = {str(qid): str(text)
+                        for qid, text in matches.items()
+                        if str(text).strip()}
+        key_to_id = {}
+        for q in self.questions:
+            try:
+                key_to_id[str(self._display_key(q))] = str(q.get("id"))
+            except Exception:
+                continue
+        self.sizes = {}
+        for key, value in (rec.get("sizes") or {}).items():
+            qid = key_to_id.get(str(key))
+            if qid is None:
+                continue
+            try:
+                self.sizes[qid] = round(float(value), 2)
+            except (TypeError, ValueError):
+                pass
+        self.aligns = {}
+        for key, value in (rec.get("aligns") or {}).items():
+            qid = key_to_id.get(str(key))
+            value = str(value or "").lower()
+            if qid is not None and value in ("left", "center", "right"):
+                self.aligns[qid] = value
+        self.current = 0 if self.questions else None
+        for i, q in enumerate(self.questions):
+            if str(q.get("id")) in self.answers:
+                self.current = i
+                break
+        if self.current is not None:
+            self.page = int(self.questions[self.current].get("page") or 0)
+        self.generated_mode = False
+        self._generated_img = None
+        self._generated_page = 0
+        return len(self.answers)
+
+    def _history_apply_style(self, rec):
+        """把历史里的笔色/纸张/答案位置/输出格式灌回控件。"""
+        ink = rec.get("ink")
+        if isinstance(ink, (list, tuple)) and len(ink) >= 3:
+            try:
+                self.ink_rgb = tuple(max(0, min(255, int(v)))
+                                     for v in ink[:3])
+            except (TypeError, ValueError):
+                pass
+        paper = rec.get("paper") if isinstance(rec.get("paper"), dict) else {}
+        size = str(paper.get("size") or "auto")
+        self.paper_size = size if size in PM.PAPER_SIZES else "auto"
+        self.paper_landscape = bool(paper.get("landscape"))
+        material = str(paper.get("material") or "clean")
+        if material in PM.PAPER_MATERIALS:
+            self.paper_kind = material
+        want_blank = (str(rec.get("answer_mode") or "").lower()
+                      == worksheet.ANSWER_MODE_BLANK)
+        changed = (self._answer_mode()
+                   != (worksheet.ANSWER_MODE_BLANK if want_blank
+                       else worksheet.ANSWER_MODE_INLINE))
+        self.var_blank.set(want_blank)
+        try:
+            label = (PAPER_FOLLOW_LABEL if self.paper_size == "auto"
+                     else PM.paper_size_label(self.paper_size))
+            self.var_paper_size.set(label)
+        except Exception:
+            pass
+        self.var_paper_land.set(self.paper_landscape)
+        self._update_style_chips()
+        self._sync_paper_controls()
+        self._draw_paper_preview()
+        kind = "png" if str(rec.get("kind") or "").lower() == "png" else "pdf"
+        self.var_outfmt.set("图片 PNG" if kind == "png" else "PDF")
+        self._on_out_format_change()
+        out = str(rec.get("output") or "")
+        if out:
+            folder, name = os.path.split(out)
+            if folder:
+                self.var_outdir.set(folder)
+            stem = os.path.splitext(name)[0]
+            self.var_outname.set("%s_续做%s" % (stem, self._out_ext()))
+            self._outname_custom = True
+        if changed:
+            self._on_answer_mode_change()
+
+    def _record_history(self, answers, coverage):
+        """生成成功后记一条历史；失败只写日志，不影响刚生成的成品。"""
+        try:
+            keyed_answers = {}
+            keyed_sizes = {}
+            keyed_aligns = {}
+            for q in self.questions:
+                qid = str(q.get("id"))
+                key = str(self._display_key(q))
+                text = answers.get(qid)
+                if text is not None and str(text).strip():
+                    keyed_answers[key] = str(text)
+                if qid in self.sizes:
+                    keyed_sizes[key] = self.sizes[qid]
+                if qid in self.aligns:
+                    keyed_aligns[key] = self.aligns[qid]
+            rec = worksheet_history.make_record(
+                source=self.source,
+                output=self.generated_path or "",
+                outputs=self.generated_paths,
+                kind=self.generated_kind or "pdf",
+                questions=int((coverage or {}).get("questions")
+                              or len(self.questions)),
+                answered=int((coverage or {}).get("answered")
+                             or len(answers)),
+                coverage=(coverage or {}).get("coverage"),
+                answer_mode=self._answer_mode(),
+                ink=self.ink_rgb,
+                paper=self._paper_cfg(),
+                answers=keyed_answers,
+                sizes=keyed_sizes,
+                aligns=keyed_aligns,
+                numbers=(self.var_numbers.get() or "").strip(),
+                pages=len((self.spec or {}).get("pages") or []),
+                ai=self._ai_used,
+                app_version=APP_VERSION)
+            records = worksheet_history.add(rec)
+            self.log("已记入做题历史（共 %d 条）：%s"
+                     % (len(records),
+                        worksheet_history.default_history_path()))
+        except Exception:
+            self.log("[warning] 做题历史写入失败：\n"
+                     + traceback.format_exc())
 
     def _first_answered_page(self, answers):
         for pg in (self.spec or {}).get("pages") or []:
@@ -3312,7 +4815,7 @@ def main(argv=None):
 
     # === ZTi 授权校验（由 激活系统/tools/install_to_host.py 插入，勿手改）===
     from zti_lic import require as _zti_require
-    _zti_require("ziti", ui="tk", argv=argv, app_version="1.6")
+    _zti_require("ziti", ui="tk", argv=argv, app_version=APP_VERSION)
     # === ZTi 授权校验结束 ===
     parser = argparse.ArgumentParser(
         prog="做题窗口.py",
