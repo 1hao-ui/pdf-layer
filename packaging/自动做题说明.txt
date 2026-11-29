@@ -1,25 +1,45 @@
 AI 自动做题 配置说明
 ================================================
 
-"AI 自动作答"需要一个答题模型。支持任何 OpenAI 兼容接口
-（DeepSeek、OpenAI、通义/Kimi/GLM 兼容接口、本地 Ollama 都行），默认 DeepSeek。
+"AI 自动作答"需要一个答题模型。程序内置了常见服务商：
+选一个服务商、填 API Key 就能用，不用记接口地址和模型名。
 
-【最简单的配置方式：软件里点】
-  打开 ZTi智能做题助手.exe → 点工具栏"AI 设置"
-  → 填 接口地址 / 模型名 / API Key → 保存。
-  配置会存到程序目录的 llm.json（下次自动读取）。
+【三步配置】
+  1. 打开 ZTi智能做题助手.exe → 点工具栏 "AI 设置"；
+  2. 在"模型服务商"里选一家（默认 DeepSeek）；
+  3. 点"去哪拿 Key…"去官网复制 API Key，粘贴进来，点"保存"。
 
-【也可以手动写 llm.json（放在 exe 同目录）】
+  接口地址和模型会自动填好。想确认能不能用，点"测试连接"：
+  显示"连接成功"就说明 Key 没问题。
+  模型名变了/不确定时，点"获取模型"从账号里实时拉列表再选。
+
+【思考模式（影响正确率）】
+  "AI 设置"里的「思考模式」有三档：
+    · 关闭（最快）      —— 直接作答，适合简单题、赶时间；
+    · 自动（服务商默认）—— 多数新模型默认就开思考；
+    · 深度思考（更准，慢）—— 强制高强度推理，理科大题建议用它。
+  思考过程也占输出 tokens：开了深度思考后，把「最大输出 tokens」
+  调到 16000 以上，否则答案可能被截断。
+  个别服务商不支持某个思考参数时，程序会自动去掉它重试，不影响作答。
+
+【内置服务商】
+  DeepSeek（推荐） / 通义千问（阿里云百炼） / Kimi（月之暗面） /
+  智谱 GLM / 豆包（火山方舟） / 硅基流动 / 腾讯混元 / MiniMax /
+  阶跃星辰 / 百度千帆 / OpenRouter / OpenAI / Google Gemini
+  其它 OpenAI 兼容服务选"自定义"，地址填到 /v1 即可。
+
+【配置存在哪】
+  程序目录的 llm.json（下次自动读取）。里面有明文 Key，不要外传。
+
+【手动写 llm.json（一般用不到）】
   {
+    "provider": "deepseek",
     "base_url": "https://api.deepseek.com/v1",
     "api_key": "sk-你的Key",
-    "model": "deepseek-chat"
+    "model": "deepseek-chat",
+    "thinking": "auto"
   }
-
-【常见服务】
-  DeepSeek：base_url = https://api.deepseek.com/v1   model = deepseek-chat
-  OpenAI  ：base_url = https://api.openai.com/v1      model = gpt-4o-mini
-  Ollama  ：base_url = http://127.0.0.1:11434/v1     model = qwen2.5:7b（不需要 Key）
+  provider / thinking 可省略：只写 base_url / model 也能用。
 
 【怎么用】
   1. 打开作业页 → 自动划区；

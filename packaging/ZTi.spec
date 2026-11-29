@@ -40,9 +40,24 @@ if APP not in _sys.path:
 from zti_lic import fonts as _zfonts  # noqa: E402
 
 _SEAL_DIR = _tempfile.mkdtemp(prefix="zti_fontseal_")
+# ZTI_FONT_V2
+_ZTI_KID = os.environ.get("ZTI_FONT_KID", "z1")
+_ZTI_KEY_FILE = os.path.normpath(os.path.join(
+    _bc.ROOT, "激活系统", "keys", "font_dek_%s.txt" % _ZTI_KID))
+_ZTI_DEK = None
+try:
+    with open(_ZTI_KEY_FILE, "r", encoding="ascii") as _f:
+        _ZTI_DEK = bytes.fromhex(_f.read().strip())
+except (OSError, ValueError):
+    raise SystemExit(
+        "[ZTi][致命] 未找到字体密钥 %s。\n"
+        "          请先运行： py -3 激活系统/tools/seal_fonts.py\n"
+        "          （1.3 的字体块必须有 DEK，不能再退回静态密钥）" % _ZTI_KEY_FILE)
 _SEALED = _zfonts.seal(
     os.path.join(FONTS),
     out_path=os.path.join(_SEAL_DIR, _zfonts.BLOB_NAME),
+    dek=_ZTI_DEK,
+    kid=_ZTI_KID if _ZTI_DEK else None,
 )
 print("[ZTi] 字体已加密：%d 个文件 / %.2f MB -> %s"
       % (_SEALED["files"], _SEALED["bytes"] / 1048576, _SEALED["path"]))
