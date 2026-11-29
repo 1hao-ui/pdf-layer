@@ -180,6 +180,24 @@ FONT_WRAPPER_COMMANDS = {
     "boldsymbol", "bm", "text", "textrm", "textsf", "texttt", "textnormal", "textbf",
     "textit", "emph", "mbox", "substack", "smash",
 }
+# 模型爱写但本引擎不认识的命令 → 用一个近义符号顶上（而不是报错）。
+COMMAND_ALIASES = {
+    "bcir": "○", "bigcirc": "○", "circledcirc": "◎", "odot": "⊙",
+    "square": "□", "blacksquare": "■", "triangle": "△", "blacktriangle": "▲",
+    "parallel": "∥", "nparallel": "∦", "simeq": "≃", "approxeq": "≅",
+    "lesssim": "≲", "gtrsim": "≳", "llbracket": "[", "rrbracket": "]",
+    "lvert": "|", "rvert": "|", "vert": "|", "Vert": "‖",
+    "micro": "μ", "ohm": "Ω", "degreec": "℃", "celsius": "℃",
+    "textdegree": "°", "ang": "∠", "parallelogram": "▱",
+    "dotsc": "…", "dotsb": "…", "dotsm": "…", "dotsi": "…",
+}
+# 纯排版命令，画出来没有任何墨迹：直接当不存在。
+IGNORED_COMMANDS = {
+    "hspace", "vspace", "phantom", "hphantom", "vphantom", "label",
+    "nonumber", "notag", "allowbreak", "nobreak", "middle", "mathstrut",
+    "strut", "relax", "protect", "mathop", "mathrel", "mathbin",
+    "mathord", "mathopen", "mathclose", "mathpunct", "mathinner",
+}
 GRID_ENVIRONMENTS = {
     "matrix": ("", ""),
     "pmatrix": ("(", ")"),
@@ -514,7 +532,19 @@ class LatexMathParser:
             return self._parse_argument()
         if command in FONT_WRAPPER_COMMANDS:
             return self._parse_argument()
-        raise LatexRenderError(f"Unsupported command: \\{command}")
+        if command in COMMAND_ALIASES:
+            return TextNode(COMMAND_ALIASES[command])
+        # 未知命令兜底：模型时不时会写 \bcir 这种既不是 LaTeX 也不是本引擎
+        # 支持的记号。以前直接抛 LatexRenderError，整份作业生成全废；现在
+        # 按「丢掉命令、保留参数」处理——画出来只是少了个装饰，不会炸。
+        if command.startswith("bcir") or command in IGNORED_COMMANDS:
+            return IgnoreNode(command)
+        if self.index < len(self.source) and self.source[self.index] == "{":
+            try:
+                return self._parse_argument()
+            except LatexRenderError:
+                return TextNode("")
+        return TextNode("")
 
     def _read_bracketed(self) -> str:
         if self.index >= len(self.source) or self.source[self.index] != "[":

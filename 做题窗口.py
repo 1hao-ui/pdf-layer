@@ -52,7 +52,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import tkinter as tk                       # noqa: E402
-from tkinter import filedialog, messagebox, ttk   # noqa: E402
+from tkinter import filedialog, messagebox, simpledialog, ttk   # noqa: E402
 from tkinter import font as tkfont         # noqa: E402
 
 from PIL import Image, ImageTk             # noqa: E402
@@ -86,7 +86,7 @@ OUT_DIR = os.path.join(APP_BASE, "out")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
 DEFAULT_SIZE_PT = 12.4
 LINE_RATIO = 1.85
-APP_VERSION = "1.9"
+APP_VERSION = "2.0"
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
@@ -566,6 +566,12 @@ class WorksheetWindow:
         self._more_anchor = None
         self._hint_after = None
         self._ai_used = False           # 本次作业用过 AI 作答（历史里打标）
+        self._ai_cache = {}             # 题目 id/题号 -> 答案：AI 解过的题不重复花钱
+        self._ai_cancel = False         # 点「取消」时让工作线程尽快停
+        self._token_answer = None       # 超上限的答复记忆：None/"double"/"skip"/("value", n)
+        self._ai_progress = (0, 0)      # (已解完, 总数)
+        self._toast_win = None          # 进度气泡窗口
+        self._toast_after = None
         self._history_win = None        # 做题历史对话框
         self._toolbar_compact = None    # 顶栏是否处于紧凑模式
 
@@ -596,7 +602,7 @@ class WorksheetWindow:
         self._outname_custom = False
         self.out_format = "pdf"          # pdf / png（输出格式）
 
-        root.title("ZTi 智能做题助手 v1.2 v%s" % APP_VERSION)
+        root.title("ZTi 智能做题助手 v%s" % APP_VERSION)
         _set_window_icon(root)
         self._setup_window_geometry()
         self._build_ui()
@@ -1963,6 +1969,9 @@ class WorksheetWindow:
         self.sizes = {}
         self.aligns = {}
         self._ai_used = False
+        # 换了作业就不能复用上一份的答案缓存（题号会撞车）
+        self._ai_cache = {}
+        self._token_answer = None
         self.generated_path = None
         self.generated_paths = []
         self.generated_kind = None
@@ -3809,17 +3818,28 @@ class WorksheetWindow:
             cfg.get("timeout") or 300))
         ttk.Spinbox(limits, textvariable=var_timeout, from_=30, to=1800,
                     increment=30, width=7).pack(side="left", padx=(4, 14))
-        ttk.Label(limits, text="最大输出 tokens").pack(side="left")
+        ttk.Label(limits, text="整份兜底 tokens").pack(side="left")
         var_tokens = tk.StringVar(value=str(int(
             cfg.get("max_tokens") or 8192)))
-        ttk.Spinbox(limits, textvariable=var_tokens, from_=1024, to=32768,
-                    increment=1024, width=8).pack(side="left", padx=(4, 0))
+        ttk.Spinbox(limits, textvariable=var_tokens, from_=1024, to=100000,
+                    increment=1024, width=8).pack(side="left", padx=(4, 14))
+        ttk.Label(limits, text="每题 tokens").pack(side="left")
+        var_q_tokens = tk.StringVar(value=str(int(
+            cfg.get("question_max_tokens") or 3072)))
+        ttk.Spinbox(limits, textvariable=var_q_tokens, from_=512, to=100000,
+                    increment=512, width=8).pack(side="left", padx=(4, 0))
+
+        ttk.Label(frm, text="「每题 tokens」是单道题的上限（上限 100000）：一道题写不完"
+                            "只影响这一题，不会再因为某一题啰嗦把整份作业挤断。",
+                  style="Muted.TLabel", wraplength=540,
+                  justify="left").grid(row=11, column=0, columnspan=2,
+                                       sticky="w", pady=(0, 6))
 
         status = ttk.Label(frm, text="", style="Muted.TLabel",
                            wraplength=540, justify="left")
-        status.grid(row=11, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        status.grid(row=12, column=0, columnspan=2, sticky="w", pady=(2, 0))
         btns = ttk.Frame(frm)
-        btns.grid(row=12, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        btns.grid(row=13, column=0, columnspan=2, sticky="e", pady=(10, 0))
 
         def set_status(text, bad=False):
             try:
@@ -3977,25 +3997,34 @@ class WorksheetWindow:
             try:
                 timeout = float(var_timeout.get())
                 max_tokens = int(var_tokens.get())
+                q_tokens = int(var_q_tokens.get())
             except (TypeError, ValueError):
                 messagebox.showerror("数值不合法",
-                                     "等待上限要是秒数，最大输出要是整数 tokens",
+                                     "等待上限要是秒数，tokens 上限要是整数",
                                      parent=top)
                 return
+            if max_tokens > 100000 or q_tokens > 100000:
+                max_tokens = min(max_tokens, 100000)
+                q_tokens = min(q_tokens, 100000)
+                set_status("上限超过 100000，已按 100000 保存。", True)
+            if q_tokens > max_tokens:
+                set_status("「每题 tokens」比「整份兜底」还大，按每题上限走没问题，"
+                           "但整份兜底建议 ≥ 每题上限。", True)
             p = by_name.get(var_prov.get()) or {}
             think = think_by_label.get(var_think.get(), "auto")
             try:
                 path = llm_client.save_config(
                     base, key, mdl, provider=p.get("id") or "custom",
-                    timeout=timeout, max_tokens=max_tokens, thinking=think)
+                    timeout=timeout, max_tokens=max_tokens,
+                    question_max_tokens=q_tokens, thinking=think)
             except Exception as e:                # noqa: BLE001
                 messagebox.showerror("保存失败", str(e), parent=top)
                 return
             self.log("AI 配置已保存：%s（%s / %s / %s / 等待 %.0f 秒 / "
-                     "最多 %d tokens）"
+                     "整份兜底 %d tokens / 每题 %d tokens）"
                      % (path, p.get("name") or "自定义", mdl,
                         llm_client.THINKING_LABELS.get(think, think),
-                        timeout, max_tokens))
+                        timeout, max_tokens, q_tokens))
             messagebox.showinfo("已保存", "AI 配置已保存到：\n%s" % path,
                                 parent=top)
             top.destroy()
@@ -4015,8 +4044,108 @@ class WorksheetWindow:
         except Exception:
             pass
 
+    # ------------------------------------------------------------ 进度气泡
+    def _toast(self, text, ms=1900):
+        """屏幕右下角的小气泡：解完一题闪一下，不挡住干活。"""
+        try:
+            if self._toast_after:
+                try:
+                    self.root.after_cancel(self._toast_after)
+                except Exception:
+                    pass
+                self._toast_after = None
+            win = self._toast_win
+            if win is None or not win.winfo_exists():
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                try:
+                    win.attributes("-topmost", True)
+                except Exception:
+                    pass
+                pal = self.pal or {}
+                frame = tk.Frame(win, bg=(pal.get("card") or "#FFFFFF"),
+                                 highlightthickness=1,
+                                 highlightbackground=(pal.get("line")
+                                                      or "#D8DEE6"))
+                frame.pack(fill="both", expand=True)
+                lbl = tk.Label(frame, text="", bg=(pal.get("card") or "#FFFFFF"),
+                               fg=(pal.get("ink") or "#233043"),
+                               font=(self.font_family, 10), padx=14, pady=8)
+                lbl.pack()
+                self._toast_win = win
+                self._toast_label = lbl
+            self._toast_label.configure(text=text)
+            win.update_idletasks()
+            w, h = win.winfo_width(), win.winfo_height()
+            rw = self.root.winfo_rootx() + self.root.winfo_width()
+            rh = self.root.winfo_rooty() + self.root.winfo_height()
+            win.geometry("+%d+%d" % (max(0, rw - w - 28), max(0, rh - h - 56)))
+            win.deiconify()
+            win.lift()
+            self._toast_after = self.root.after(ms, self._toast_hide)
+        except Exception:
+            pass
+
+    def _toast_hide(self):
+        self._toast_after = None
+        try:
+            if self._toast_win is not None and self._toast_win.winfo_exists():
+                self._toast_win.withdraw()
+        except Exception:
+            pass
+
+    def _ask_more_tokens(self, number, page, limit):
+        """单题撞 tokens 上限：问一次，之后本轮作业都按这个答复走。
+
+        以前每撞一次弹一次，长作业要连点好几个框；现在把答复记在
+        ``self._token_answer`` 里（"double" 翻倍 / ("value", n) 固定值 /
+        "skip" 跳过），后面的题直接套用，不再打扰。
+        """
+        memo = getattr(self, "_token_answer", None)
+        if memo is not None:
+            kind = memo if isinstance(memo, str) else memo[0]
+            if kind == "skip":
+                self.log("第 %s 页 第 %s 题又超上限：按上次的选择跳过（不再提示）。"
+                         % (page + 1, number))
+                return None
+            if kind == "value":
+                want = int(memo[1])
+            else:
+                want = 0
+            # 记忆值必须比当前上限大才会触发重解，否则继续翻倍
+            return max(int(limit) * 2, int(limit) + 1024, want)
+
+        ans = messagebox.askyesnocancel(
+            "这一题写不下了",
+            "第 %s 页 第 %s 题 输出到 %d tokens 就被截断了，答案不完整。\n\n"
+            "要加大上限重解吗？（选一次就记住，本次作业后面不再问）\n"
+            "「是」= 这一题上限翻倍再解一次\n"
+            "「否」= 自己填一个上限\n"
+            "「取消」= 跳过这题，后面超限也自动跳过" % (page + 1, number, limit),
+            parent=self.root)
+        if ans is None:
+            self._token_answer = "skip"
+            self.log("已选择：本次作业后面再超上限就自动跳过。")
+            return None
+        if ans:
+            self._token_answer = "double"
+            self.log("已选择：后面超上限的题都自动翻倍重解，不再提示。")
+            return max(int(limit) * 2, int(limit) + 1024)
+        try:
+            val = simpledialog.askinteger(
+                "给这一题多少 tokens", "第 %s 页 第 %s 题的新上限：" % (page + 1, number),
+                initialvalue=int(limit) * 2, minvalue=512, maxvalue=100000,
+                parent=self.root)
+        except Exception:
+            val = None
+        if not val or int(val) <= int(limit):
+            return None
+        self._token_answer = ("value", int(val))
+        self.log("已选择：后面超上限的题都用 %d tokens 重解，不再提示。" % int(val))
+        return int(val)
+
     def ai_solve(self):
-        """一键 AI 作答：划好题后自动调模型，把答案填进每题编辑框（不写文件）。"""
+        """一键 AI 作答：逐题调模型，解一题填一题，缓存已解题不重复花钱。"""
         if self._busy:
             self.log("正在忙，稍后再点。")
             return
@@ -4039,11 +4168,14 @@ class WorksheetWindow:
         cfg = llm_client.public_config()
         self._ai_started = time.monotonic()
         self._ai_limit = float(cfg.get("timeout") or 300.0)
-        self._set_busy(True, "AI 正在作答…（%s）" % cfg.get("model"))
-        self.log("AI 作答中：%s @ %s（%s / 等待上限 %.0f 秒，最多 %s tokens）"
+        self._ai_cancel = False
+        self._token_answer = None       # 每轮重新问一次，之后就照这轮的答复走
+        self._ai_progress = (0, 0)
+        self._set_busy(True, "AI 正在逐题作答…（%s）" % cfg.get("model"))
+        self.log("AI 逐题作答：%s @ %s（%s / 每题 %d tokens，超上限只问一次）"
                  % (cfg.get("model"), cfg.get("base_url"),
-                    cfg.get("thinking_label") or "默认", self._ai_limit,
-                    cfg.get("max_tokens")))
+                    cfg.get("thinking_label") or "默认",
+                    cfg.get("question_max_tokens")))
 
         import queue
         import threading
@@ -4055,13 +4187,33 @@ class WorksheetWindow:
             prompt_spec = dict(self.spec)
             prompt_spec["answer_mode"] = worksheet.ANSWER_MODE_BLANK
 
+        qq = self._ai_queue
+        cache = self._ai_cache
+        total_holder = {"total": len(self.questions)}
+
+        def on_event(kind, **info):
+            qq.put(("event", kind, info, None))
+
+        def ask_more_tokens(number, page, limit):
+            if self._ai_cancel:
+                return None
+            holder = {"event": threading.Event(), "value": None}
+            qq.put(("ask", "tokens", {"number": number, "page": page,
+                                      "limit": limit}, holder))
+            while not holder["event"].wait(0.2):
+                if self._ai_cancel:
+                    return None
+            return holder["value"]
+
         def worker():
             try:
-                got = llm_client.solve_worksheet(
-                    prompt_spec, ai_prompt.worksheet_prompt(prompt_spec))
-                self._ai_queue.put((got, None))
+                got = llm_client.solve_worksheet_progressive(
+                    prompt_spec, cache=cache, on_event=on_event,
+                    ask_more_tokens=ask_more_tokens,
+                    stop=lambda: self._ai_cancel)
+                qq.put(("done", None, got, None))
             except Exception as e:                       # noqa: BLE001
-                self._ai_queue.put((None, e))
+                qq.put(("done", None, None, e))
 
         threading.Thread(target=worker, daemon=True, name="ai-solve").start()
         self.root.after(80, self._ai_poll)
@@ -4073,9 +4225,11 @@ class WorksheetWindow:
             return
         try:
             elapsed = time.monotonic() - self._ai_started
+            done, total = self._ai_progress
+            where = ("已解 %d/%d 题" % (done, total)) if total else "正在准备"
             self.status_label.configure(
-                text="AI 正在作答… 已等待 %d 秒（上限 %.0f 秒，题多可在「AI 设置」调大）"
-                     % (int(elapsed), self._ai_limit))
+                text="AI 正在作答… %s · 已等待 %d 秒（上限 %.0f 秒）"
+                     % (where, int(elapsed), self._ai_limit))
         except Exception:
             pass
         try:
@@ -4084,17 +4238,87 @@ class WorksheetWindow:
             pass
 
     def _ai_poll(self):
-        """主线程轮询 AI 结果：跨线程只传 queue，避免 tkinter 线程安全问题。"""
+        """主线程轮询 AI 事件队列：跨线程只传 queue，避免 tkinter 线程安全问题。"""
         q = getattr(self, "_ai_queue", None)
         if q is None:
             return
+        drain = 0
+        while drain < 40:
+            try:
+                kind, sub, payload, holder = q.get_nowait()
+            except Exception:
+                break
+            drain += 1
+            if kind == "event":
+                self._ai_event(sub, payload)
+            elif kind == "ask":
+                value = self._ask_more_tokens(payload["number"],
+                                              payload["page"],
+                                              payload["limit"])
+                holder["value"] = value
+                holder["event"].set()
+            elif kind == "done":
+                self._ai_queue = None
+                self._ai_done(payload, holder)
+                return
         try:
-            got, err = q.get_nowait()
+            self.root.after(100, self._ai_poll)
         except Exception:
-            self.root.after(80, self._ai_poll)
+            pass
+
+    def _ai_event(self, kind, info):
+        """把工作线程发来的进度事件翻成界面动作。"""
+        idx = int(info.get("index") or 0)
+        total = int(info.get("total") or 0)
+        number = info.get("number")
+        page = int(info.get("page") or 0)
+        if total:
+            self._ai_progress = (max(0, idx - (1 if kind in ("start",) else 0)),
+                                 total)
+        if kind == "start":
+            try:
+                self.status_label.configure(
+                    text="AI 正在做第 %d/%d 题（第 %d 页 第 %s 题）…"
+                         % (idx, total, page + 1, number))
+            except Exception:
+                pass
             return
-        self._ai_queue = None
-        self._ai_done(got, err)
+        if kind == "done":
+            ans = str(info.get("answer") or "")
+            qid = None
+            for q in self.questions:
+                if str(q.get("number")) == str(number) or str(q.get("id")) == str(info.get("question")):
+                    qid = str(q.get("id"))
+                    break
+            if qid is not None and ans.strip():
+                self.answers[qid] = ans
+                self._ai_used = True
+                try:
+                    self._rebuild_question_views()
+                    self._sync_editor_from_current()
+                    self._schedule_live_preview(True, 200)
+                except Exception:
+                    pass
+            self._ai_progress = (idx, total)
+            self._toast("已完成第 %d 页 第 %s 题（%d/%d）"
+                        % (page + 1, number, idx, total))
+            self.log("第 %d 页 第 %s 题 已完成（%d/%d，%s tokens，%.1f 秒）"
+                     % (page + 1, number, idx, total, info.get("limit"),
+                        (info.get("elapsed_ms") or 0) / 1000.0))
+            return
+        if kind == "cached":
+            self._ai_progress = (idx, total)
+            self.log("第 %d 页 第 %s 题 命中缓存，跳过" % (page + 1, number))
+            return
+        if kind == "token_limit":
+            self.log("第 %d 页 第 %s 题 撞到 %s tokens 上限"
+                     % (page + 1, number, info.get("limit")))
+            return
+        if kind == "skipped":
+            self.log("第 %d 页 第 %s 题 未作答：%s"
+                     % (page + 1, number, info.get("limit")))
+            self._toast("第 %d 页 第 %s 题 跳过" % (page + 1, number), 1500)
+            return
 
     def _ai_done(self, got, err):
         self._set_busy(False)
@@ -4142,13 +4366,28 @@ class WorksheetWindow:
         self._update_status()
         self._schedule_live_preview(True, 80)
         meta = (got or {}).get("meta") or {}
-        self.log("AI 作答完成：%d 题（%s ms，模型 %s）"
-                 % (filled, meta.get("elapsed_ms"), meta.get("model")))
+        failed = (got or {}).get("failed") or {}
+        short = (got or {}).get("token_short") or []
+        cached_n = len((got or {}).get("cached") or [])
+        self.log("AI 作答完成：%d 题（%s ms，模型 %s，缓存跳过 %d 题）"
+                 % (filled, meta.get("elapsed_ms"), meta.get("model"), cached_n))
+        if failed:
+            self.log("未作答 %d 题：%s" % (len(failed), "、".join(
+                "第%s题" % k for k in list(failed)[:10])))
+            if short:
+                self._warn("有 %d 题超出单题 tokens 上限没写完整：%s\n\n"
+                           "可以在「AI 设置」里把「每题 tokens」调大，"
+                           "再点一次「AI 自动作答」——已经解好的题会直接跳过。"
+                           % (len(short), "、".join(str(x) for x in short[:10])))
         try:
             self.status_label.configure(
-                text="AI 已答 %d 题 · 可手动修改后点「生成手写作答」" % filled)
+                text="AI 已答 %d 题%s · 可手动修改后点「生成手写作答」"
+                     % (filled, ("（%d 题未完整）" % len(failed)) if failed else ""))
         except Exception:
             pass
+        self._toast("AI 作答结束：%d 题完成%s"
+                    % (filled, ("，%d 题待补" % len(failed)) if failed else ""),
+                    2600)
 
     def _dlg_generate(self):
         """「另存为…」：按当前输出格式临时选位置，并把选择回填到界面。"""
@@ -4910,7 +5149,7 @@ def main(argv=None):
 
     # === ZTi 授权校验（由 激活系统/tools/install_to_host.py 插入，勿手改）===
     from zti_lic import require as _zti_require
-    _zti_require("ziti", ui="tk", argv=argv, app_version="1.2")
+    _zti_require("ziti", ui="tk", argv=argv, app_version=APP_VERSION)
     # === ZTi 授权校验结束 ===
     parser = argparse.ArgumentParser(
         prog="做题窗口.py",

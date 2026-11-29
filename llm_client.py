@@ -45,11 +45,17 @@ import uuid
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_TIMEOUT = 300.0          # 题多/难题时模型可能要写几分钟，别过早掐断
-DEFAULT_MAX_TOKENS = 8192        # 2048 在题量多时会截断 JSON
+DEFAULT_MAX_TOKENS = 8192        # 整份作业一次性作答时的兜底上限（旧接口用）
+# 逐题作答时的单题输出上限：一道题的答案远用不到 8192；单题封顶后，长题
+# 只会浪费自己那一道的额度，不会把整份作业的 token 预算一次性吃光。
+DEFAULT_QUESTION_MAX_TOKENS = 3072
+# 用户可填的上限天花板。原来卡在 32768，长题（多页推导、带大量公式）写
+# 到一半就 finish=length；放到 100000 让设置项能直接开到百万级以内。
+MAX_TOKENS_CAP = 100000
 
 # 自有 User-Agent：不少网关（Cloudflare 前置）会直接 403 掉 urllib 默认的
 # "Python-urllib/x.y"（OpenCode 返回 error code: 1010）。
-DEFAULT_UA = "ZTi-Handwriting/1.2"
+DEFAULT_UA = "ZTi-Handwriting/2.0"
 
 # OpenCode Go 网关要求每个会话带稳定 ID，否则 400 MissingSessionID。
 _OPENCODE_HOSTS = ("opencode.ai", "www.opencode.ai")
@@ -269,11 +275,11 @@ def provider_name(pid):
 
 def save_config(base_url, api_key, model, path=None,
                 timeout=None, max_tokens=None, provider=None,
-                thinking=None):
+                thinking=None, question_max_tokens=None):
     """把 AI 配置写到 llm.json（打包版写在 exe 同目录），返回路径。
 
-    timeout / max_tokens / thinking 只在显式传入时写入；不传则保留目标
-    文件里原值（这样老版本界面保存时不会把用户手改的设置抹掉）。
+    timeout / max_tokens / question_max_tokens / thinking 只在显式传入时写入；
+    不传则保留目标文件里原值（这样老版本界面保存时不会把用户手改的设置抹掉）。
     """
     if path is None:
         for cand in CONFIG_FILES:
@@ -328,6 +334,13 @@ def save_config(base_url, api_key, model, path=None,
             data["max_tokens"] = int(max_tokens)
         except (TypeError, ValueError):
             pass
+    if question_max_tokens is None and old.get("question_max_tokens") is not None:
+        data["question_max_tokens"] = old.get("question_max_tokens")
+    if question_max_tokens is not None:
+        try:
+            data["question_max_tokens"] = int(question_max_tokens)
+        except (TypeError, ValueError):
+            pass
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return path
@@ -356,6 +369,8 @@ def config():
                       DEFAULT_TIMEOUT, float)
     max_tokens = _number("HANDWRITE_LLM_MAX_TOKENS", fc, "max_tokens",
                          DEFAULT_MAX_TOKENS, int)
+    q_tokens = _number("HANDWRITE_LLM_QUESTION_TOKENS", fc,
+                       "question_max_tokens", DEFAULT_QUESTION_MAX_TOKENS, int)
     pid = provider_id_for(base)
     think_raw = (_env("HANDWRITE_LLM_THINKING")
                  or str(fc.get("thinking") or "")).strip().lower()
@@ -373,7 +388,8 @@ def config():
         "thinking": thinking,
         "thinking_label": THINKING_LABELS.get(thinking, thinking),
         "timeout": max(5.0, min(1800.0, timeout)),
-        "max_tokens": max(256, min(32768, max_tokens)),
+        "max_tokens": max(256, min(MAX_TOKENS_CAP, max_tokens)),
+        "question_max_tokens": max(512, min(MAX_TOKENS_CAP, q_tokens)),
         "vision": _env("HANDWRITE_LLM_VISION", "1") not in
                   ("0", "false", "False", "no"),
     }
@@ -396,9 +412,11 @@ def public_config():
             "api_key": masked,
             "vision": c["vision"],
             "timeout": c["timeout"], "max_tokens": c["max_tokens"],
+            "question_max_tokens": c["question_max_tokens"],
             "env": ["HANDWRITE_LLM_BASE_URL", "HANDWRITE_LLM_API_KEY",
                     "HANDWRITE_LLM_MODEL", "HANDWRITE_LLM_VISION",
                     "HANDWRITE_LLM_TIMEOUT", "HANDWRITE_LLM_MAX_TOKENS",
+                    "HANDWRITE_LLM_QUESTION_TOKENS",
                     "HANDWRITE_LLM_THINKING"],
             "config_files": list(CONFIG_FILES)}
 
@@ -585,21 +603,78 @@ def _messages(prompt, spec, vision):
             {"role": "user", "content": content}]
 
 
+_JSON_ESC_OK = set('"\\/bfnrtu')
+
+
+def _repair_json_escapes(text):
+    """把 JSON 里非法的反斜杠转义补成双反斜杠。
+
+    模型写公式（``\\sqrt{3}``、``\\dot{U}``、``\\frac``）时，经常忘记在 JSON 里
+    转义反斜杠，``\\d``/``\\f``/``\\s`` 直接就是非法转义，``json.loads`` 当场报
+    ``Invalid \\escape``。这类回复内容本身是对的、只是转义不规范，丢掉整题太亏
+    （旧版就是把整份作业判为失败），这里修一下再解析。
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1] if i + 1 < n else ""
+        if not nxt:
+            out.append("\\\\")
+            i += 1
+            continue
+        if nxt in _JSON_ESC_OK:
+            if nxt == "u":
+                hexpart = text[i + 2:i + 6]
+                if len(hexpart) == 4 and all(h in "0123456789abcdefABCDEF"
+                                             for h in hexpart):
+                    out.append(text[i:i + 6])
+                    i += 6
+                    continue
+            elif nxt in "bfnrt":
+                # \frac \beta \theta \rho \nu —— 这些「合法转义」后紧跟字母，
+                # 说明模型本来想写的是 LaTeX 命令，不是换行/换页。
+                after = text[i + 2] if i + 2 < n else ""
+                if after.isascii() and after.isalpha():
+                    out.append("\\\\" + nxt)
+                    i += 2
+                    continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        out.append("\\\\")
+        i += 1
+    return "".join(out)
+
+
 def _extract_answers(text):
     """从模型回复里解析 {"answers": {...}}（容忍代码块/前后废话）。"""
     raw = (text or "").strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```[a-zA-Z]*\s*", "", raw)
         raw = re.sub(r"\s*```$", "", raw)
+
+    def _loads(s):
+        # 先修一遍转义再解析：模型写公式时几乎总忘转义反斜杠，而 \frac/\beta
+        # 这类恰好又是「合法转义」，不先修就会把 \f 吃成换页符，答案里的公式糊掉。
+        try:
+            return json.loads(_repair_json_escapes(s))
+        except Exception:
+            return json.loads(s)
+
     try:
-        obj = json.loads(raw)
+        obj = _loads(raw)
     except Exception:
         i, j = raw.find("{"), raw.rfind("}")
         if i < 0 or j <= i:
             raise LlmError("模型没有返回 JSON：%r" % raw[:200], code=502,
                            hint="换更强/更听话的模型，或检查提示词是否被截断")
         try:
-            obj = json.loads(raw[i:j + 1])
+            obj = _loads(raw[i:j + 1])
         except Exception as e:
             raise LlmError("模型返回的 JSON 解析失败：%s" % e, code=502)
     answers = obj.get("answers") if isinstance(obj, dict) else None
@@ -828,6 +903,222 @@ def solve_worksheet(spec, prompt, vision=None, model=None, repair=True):
             "repaired_questions": repaired,
         },
     }
+
+
+def _flatten_questions(spec):
+    """把 spec 摊平成 [(源页号, 页宽, 页高, 题目 dict)]，保持版面顺序。"""
+    out = []
+    for pg in (spec or {}).get("pages") or []:
+        pw = float(pg.get("width_pt") or 595.0)
+        ph = float(pg.get("height_pt") or 842.0)
+        for q in pg.get("questions") or []:
+            out.append((pg.get("page", 0), pw, ph, q))
+    return out
+
+
+def _question_key(q):
+    """缓存键：题目 id 优先，其次题号。"""
+    return str(q.get("id") or q.get("number") or "")
+
+
+def _question_no(q):
+    return str(q.get("number") or q.get("id") or "")
+
+
+def _one_payload(prompt, sub_spec, use_vision, c, use_model, limit, thinking):
+    payload = {
+        "model": use_model,
+        "messages": _messages(prompt, sub_spec, use_vision),
+        "max_tokens": int(limit),
+        "response_format": {"type": "json_object"},
+    }
+    if thinking == "off":
+        payload["temperature"] = 0.2
+    payload.update(thinking_body(c["provider"], thinking))
+    return payload
+
+
+def solve_worksheet_progressive(spec, cache=None, on_event=None,
+                                ask_more_tokens=None, stop=None,
+                                question_max_tokens=None, model=None,
+                                vision=None, questions=None):
+    """逐题调模型作答，边解边回报进度，单题超出 token 上限时问用户。
+
+    与 :func:`solve_worksheet` 的区别：不再「一次把整份作业塞进一个请求」，
+    而是**一道题一个请求**——
+
+    * 每题有自己的 ``max_tokens`` 上限（默认 config 里的
+      ``question_max_tokens``，3072）。某题写不完只会截断自己，不影响别的题；
+    * ``cache`` 里已有的题（``{题目 id 或题号: 答案}``）直接跳过，不重复花钱；
+    * 每解完一题回调 ``on_event``，界面可以弹「第几页第几题已完成」；
+    * 某题 ``finish_reason == "length"`` 时回调
+      ``ask_more_tokens(题号, 页号, 当前上限)``，返回更大的上限就重解该题，
+      返回 None/0 就把这题记为「超出上限未作答」，继续下一题。
+
+    参数
+    ----
+    spec              : worksheet.analyze() 的结果（可含 ``answer_mode``）
+    cache             : 可选的答案缓存 dict（会被就地更新）
+    on_event          : ``f(kind, **info)``，kind ∈ start/done/cached/token_limit/
+                        skipped/final；在**工作线程**里被调用
+    ask_more_tokens   : ``f(题号, 页号, 当前上限) -> 新上限或 None``；
+                        也在工作线程里被调用，需自行阻塞到用户做出选择
+    stop              : 可选的 ``f() -> bool``，返回 True 时在中途停下
+    questions         : 可选，只解这些题（题目 dict 列表或题号集合）
+
+    返回 ``{"answers": {...}, "meta": {...}, "token_short": [...],
+    "failed": {...}, "cached": [...], "order": [...]}``
+    """
+    c = config()
+    if not c["api_key"]:
+        raise LlmError("还没有配置模型的 API Key", code=400,
+                       hint="打开「AI 设置」，选一个服务商（如 DeepSeek），"
+                            "把 API Key 粘进去保存即可")
+    cache = cache if cache is not None else {}
+    use_vision = c["vision"] if vision is None else bool(vision)
+    use_model = model or c["model"]
+    thinking = c.get("thinking") or DEFAULT_THINKING
+    headers = _headers(c["api_key"], c["base_url"])
+    per_q_limit = int(question_max_tokens or c["question_max_tokens"]
+                      or DEFAULT_QUESTION_MAX_TOKENS)
+    answer_mode = str((spec or {}).get("answer_mode") or "").strip().lower()
+
+    import ai_prompt                       # 延迟导入：llm_client 可单独用
+
+    items = _flatten_questions(spec)
+    if questions:
+        want = set()
+        for it in questions:
+            if isinstance(it, dict):
+                want.add(_question_key(it))
+                want.add(_question_no(it))
+            else:
+                want.add(str(it))
+        items = [it for it in items
+                 if _question_key(it[3]) in want or _question_no(it[3]) in want]
+    total = len(items)
+    answers, failed, token_short, cached, order = {}, {}, [], [], []
+    t0 = time.perf_counter()
+
+    def emit(kind, **info):
+        if on_event is not None:
+            try:
+                on_event(kind, **info)
+            except Exception:
+                pass
+
+    for idx, (page_no, pw, ph, q) in enumerate(items, 1):
+        if stop is not None and stop():
+            break
+        qid, num = _question_key(q), _question_no(q)
+        order.append(num)
+        emit("start", index=idx, total=total, page=page_no, number=num,
+             question=qid)
+        hit = cache.get(qid) or cache.get(num)
+        if hit and str(hit).strip():
+            answers[num] = str(hit)
+            cached.append(num)
+            emit("cached", index=idx, total=total, page=page_no, number=num,
+                 answer=str(hit))
+            continue
+
+        limit = per_q_limit
+        attempt = 0
+        while True:
+            attempt += 1
+            sub = {"pages": [{"page": page_no, "width_pt": pw, "height_pt": ph,
+                              "questions": [q]}],
+                   "answer_mode": answer_mode} if answer_mode else \
+                  {"pages": [{"page": page_no, "width_pt": pw, "height_pt": ph,
+                              "questions": [q]}]}
+            prompt = ai_prompt.worksheet_prompt(sub)
+            payload = _one_payload(prompt, sub, use_vision, c, use_model,
+                                   limit, thinking)
+            resp, _sent = _post_with_retry(payload, headers, c)
+            try:
+                choice = resp["choices"][0]
+                text = choice["message"]["content"]
+            except Exception:
+                raise LlmError("模型响应结构异常：%s" % str(resp)[:300],
+                               code=502)
+            finish = str(choice.get("finish_reason") or "")
+            if finish == "length":
+                # 单题撞上限：只影响这一题，问用户要不要把这一题的上限调大
+                if num not in token_short:
+                    token_short.append(num)
+                emit("token_limit", index=idx, total=total, page=page_no,
+                     number=num, limit=limit, attempt=attempt)
+                new_limit = None
+                if ask_more_tokens is not None and attempt <= 3:
+                    try:
+                        new_limit = ask_more_tokens(num, page_no, limit)
+                    except Exception:
+                        new_limit = None
+                if not new_limit or int(new_limit) <= limit:
+                    failed[num] = "超出单题 tokens 上限（%d），未取到完整答案" % limit
+                    emit("skipped", index=idx, total=total, page=page_no,
+                         number=num, limit=limit)
+                    break
+                limit = int(new_limit)
+                continue
+            try:
+                got = _extract_answers(text)
+            except LlmError as e:
+                failed[num] = str(e)
+                emit("skipped", index=idx, total=total, page=page_no,
+                     number=num, limit=limit)
+                break
+            # 单题请求里模型可能仍用别的键，取第一条可用答案
+            val = None
+            for key in (num, qid, "Q" + num, num.lstrip("Q")):
+                if key in got and str(got[key]).strip():
+                    val = str(got[key])
+                    break
+            if val is None and got:
+                val = str(next(iter(got.values())))
+            if not val:
+                failed[num] = "模型没有返回这一题的答案"
+                emit("skipped", index=idx, total=total, page=page_no,
+                     number=num, limit=limit)
+                break
+            answers[num] = val
+            if num in token_short:          # 加大上限后补回来了，不算「欠账」
+                token_short.remove(num)
+            cache[qid] = val
+            cache[num] = val
+            emit("done", index=idx, total=total, page=page_no, number=num,
+                 answer=val, limit=limit,
+                 elapsed_ms=int(round((time.perf_counter() - t0) * 1000)))
+            break
+
+    vague = [k for k, v in answers.items() if looks_vague(v)]
+    result = {
+        "answers": answers,
+        "vague": vague,
+        "missing": [n for n in order if n not in answers],
+        "repaired": [],
+        "token_short": token_short,
+        "failed": failed,
+        "cached": cached,
+        "order": order,
+        "meta": {
+            "model": use_model,
+            "base_url": c["base_url"],
+            "elapsed_ms": int(round((time.perf_counter() - t0) * 1000)),
+            "vision": use_vision,
+            "thinking": thinking,
+            "timeout_s": c["timeout"],
+            "mode": "per-question",
+            "questions": total,
+            "question_max_tokens": per_q_limit,
+            "answered": len(answers),
+            "cached_questions": len(cached),
+            "token_short_questions": list(token_short),
+        },
+    }
+    emit("final", index=total, total=total, answers=dict(answers),
+         failed=dict(failed), meta=result["meta"])
+    return result
 
 
 if __name__ == "__main__":

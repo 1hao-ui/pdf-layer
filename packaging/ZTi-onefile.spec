@@ -31,6 +31,23 @@ HIDDEN = [
     "fontlib.intake", "fontlib.autotune", "fontlib.builder", "fontlib.importer", "fontlib.preview",
 ]
 
+# scipy.ndimage 在 `from scipy import ndimage` 时会顺着 __getattr__ 惰性引入
+# scipy._external.array_api_compat.* 等私有模块；这些模块静态分析看不到，
+# 只打 `--smoke` 看不出来，一分析扫描件就 ModuleNotFoundError:
+#   No module named 'scipy._external.array_api_compat.numpy.fft'
+# 所以把 scipy 的纯 Python 子模块全收进来（顺带 numpy 的惰性部分）。
+from PyInstaller.utils.hooks import collect_submodules
+
+for _pkg in ("scipy", "scipy._external", "numpy._core", "numpy.lib"):
+    try:
+        HIDDEN += collect_submodules(
+            _pkg,
+            filter=lambda n: ".tests" not in n and not n.startswith("scipy.tests"),
+        )
+    except Exception as _exc:      # 包不存在时不影响其他包的收集
+        print("collect_submodules(%s) 跳过：%s" % (_pkg, _exc))
+HIDDEN = sorted(set(HIDDEN))
+
 a = Analysis([os.path.join(APP, "做题窗口.py")], pathex=[APP],
              datas=DATAS, hiddenimports=HIDDEN, noarchive=False)
 pyz = PYZ(a.pure)

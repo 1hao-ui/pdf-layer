@@ -154,6 +154,8 @@ SCAN_LINE_GAP_RATIO = 0.55        # 同一题内的换行间距上限（行高�
 SCAN_SECTION_GAP_RATIO = 6.0      # 无题号时：空白 ≥ 行高×该值 → 新题段
 SCAN_SECTION_GAP_PAGE_RATIO = 0.08  # 同上，页高比例下限
 SCAN_MERGE_INDENT_RATIO = 0.9     # 假锚点纠正：首行缩进超过该值 → 并回上一题
+SCAN_ANCHOR_MIN_GAP_RATIO = 0.9   # 真题号上方至少要有这么多空白（行高比例）
+SCAN_ANCHOR_WRAP_MARGIN_RATIO = 0.10  # 上一行右端离正文右边界多近算「折行到满」
 
 # 表头/页脚识别
 IMG_HEADER_REGION = 0.15          # 页高顶部 15% 内才可能是表头
@@ -1241,7 +1243,10 @@ def _scan_question_blocks(bands, line_h, h_px, page_no, warnings):
             anchor_idx = []      # 孤立证据不足：宁可整页一题，也不乱切
 
     if anchor_idx:
-        starts = list(anchor_idx)
+        starts = _drop_wrapped_starts(anchor_idx, bands, line_h,
+                                      content_left, content_right)
+        if not starts:
+            starts = [0]
         starts[0] = 0                    # 题号前的内容（页内小标题等）并入第一题
     else:
         starts = _scan_section_starts(bands, line_h, h_px)
@@ -1256,7 +1261,53 @@ def _scan_question_blocks(bands, line_h, h_px, page_no, warnings):
         if seg:
             blocks.append(list(seg))
 
-    return blocks, content_left, content_right
+    # 兜底合并：切出来的「块」如果只有一行且紧跟下一块（中间没有答题空
+    # 白），那它多半是题号行/小标题行被单独切开了——并回下一块，避免一道
+    # 题显示成两个答题区（用户实测：题 11 + 图被拆成两个区域）。
+    merged = []
+    for blk in blocks:
+        if merged and _is_orphan_head(merged[-1], blk, line_h):
+            merged[-1].extend(blk)
+        else:
+            merged.append(blk)
+    return merged, content_left, content_right
+
+
+def _drop_wrapped_starts(anchor_idx, bands, line_h, content_left, content_right):
+    """去掉「其实是正文折行 / 手写答案行」的假锚点。
+
+    无 OCR 时，行首几个窄笔画（汉字的偏旁、下标、细竖笔，或手写行首的
+    「解」「=」）都会被当成「题号 token」，于是一道题的第二行正文、或者
+    手写答案的每一行都能当新题起点，答题区就被切成好几块（用户实测：一道
+    题画出两个框）。
+
+    真题号上方一定留了空行，而折行续行紧贴上一行、且上一行右端顶到了正文
+    右边界。两个条件同时成立时才丢——只按「上方空白不够」丢会误伤那种题干
+    与题号排得很紧的扫描件（实测：第五章作业从 9 题掉到 5 题）。
+    """
+    content_w = max(1.0, content_right - content_left)
+    margin = content_right - content_w * SCAN_ANCHOR_WRAP_MARGIN_RATIO
+    keep = []
+    for i in anchor_idx:
+        if i <= 0:
+            keep.append(i)
+            continue
+        prev = bands[i - 1]
+        gap = bands[i]["top"] - prev["bottom"]
+        wrapped = float(prev.get("right") or 0.0) >= margin
+        if wrapped and gap < line_h * SCAN_ANCHOR_MIN_GAP_RATIO:
+            continue                     # 紧贴满宽上一行：折行续行，不是新题
+        keep.append(i)
+    return keep
+
+
+def _is_orphan_head(head, nxt, line_h):
+    """head 是否只是一行「题号/小标题」，应并进下一块。"""
+    if len(head) > 1 or not nxt:
+        return False
+    b = head[0]
+    gap = nxt[0]["top"] - b["bottom"]
+    return gap <= line_h * 1.0 and b["kind"] == "text"
 
 
 def _image_blocks(img, page_w, page_h, dpi, page_no):

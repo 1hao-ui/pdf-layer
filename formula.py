@@ -18,6 +18,7 @@
     has_formula(text) -> bool
 """
 import os
+import re
 import sys
 import threading
 from functools import lru_cache
@@ -222,13 +223,70 @@ def _box(latex, size_px, font_path, ink, math_font_path=None, display=False):
     """
     math_font_path = math_font_path or font_path
     r = _ensure_engine(font_path, size_px, ink, math_font_path)
-    box = _render_at(r, latex, size_px, size_comp(math_font_path), display)
+    k = size_comp(math_font_path)
+    # 容错：模型写的 LaTeX 千奇百怪（\bcir 这种它自己造的、花括号忘配对）。
+    # 渲染失败一律不往上抛——先按「删掉不认识的命令」重试，再不行就当纯文本
+    # 画出来。宁可公式丑一点，也不能让整份作业生成失败。
+    try:
+        box = _render_at(r, latex, size_px, k, display)
+    except Exception:
+        box = None
+        for candidate in _latex_fallbacks(latex):
+            try:
+                box = _render_at(r, candidate, size_px, k, display)
+                break
+            except Exception:
+                continue
+        if box is None:
+            box = _render_at(r, "", size_px, k, display)
     if FORMULA_THIN_LEVEL > 0 and int(size_px) >= 44:
         try:
             box.image = _thin_formula_image(box.image, FORMULA_THIN_LEVEL)
         except Exception:
             pass
     return box
+
+
+_FALLBACK_CMD = re.compile(r"\\[A-Za-z]+\*?")
+
+
+def _known_cmds():
+    """本引擎认得的命令名集合（用于降级时判断哪些反斜杠命令该删）。"""
+    try:
+        from mthw import math_renderer as mr
+    except Exception:
+        return frozenset()
+    names = set()
+    for attr in ("COMMAND_SYMBOLS", "COMMAND_TEXT", "FONT_WRAPPER_COMMANDS",
+                 "COMMAND_ALIASES", "IGNORED_COMMANDS"):
+        names |= set(getattr(mr, attr, ()) or ())
+    names |= {
+        "frac", "dfrac", "tfrac", "binom", "sqrt", "bar", "overline",
+        "underline", "vec", "hat", "widehat", "tilde", "widetilde", "dot",
+        "ddot", "overrightarrow", "overleftarrow", "overleftrightarrow",
+        "overset", "stackrel", "underset", "begin", "end", "left", "right",
+        "limits", "nolimits", "displaylimits", "displaystyle", "textstyle",
+        "scriptstyle", "scriptscriptstyle", "quad", "qquad", "mod", "bmod",
+        "pmod", "cdot", "prime", "operatorname",
+    }
+    return frozenset(names)
+
+
+_KNOWN_CMDS = _known_cmds()
+
+
+def _latex_fallbacks(latex):
+    """渲染失败时的降级候选：先只删不认识的命令，再整段当纯文本。"""
+    out = []
+    out.append(_FALLBACK_CMD.sub(
+        lambda m: m.group(0) if m.group(0).lstrip("\\") in _KNOWN_CMDS else "",
+        latex))
+    plain = _FALLBACK_CMD.sub("", latex)
+    for ch in "{}^_":
+        plain = plain.replace(ch, "")
+    out.append(plain)
+    out.append("")
+    return out
 
 
 def _render_at(r, latex, size_px, k, display):

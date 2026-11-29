@@ -48,6 +48,60 @@ PAGE_BOTTOM_PT = 676.0         # 触发降字号重排的底限（页码在 ~690
 
 NO_LINE_START = "，。；、：？！）》」』”’%,.;:?!)]}"
 NO_LINE_END = "（《「『“‘([{"
+
+
+def _is_ascii_word_char(ch):
+    """ASCII 字母/数字：这些字符组成的「词」不许从中间断开。"""
+    return ch.isascii() and ch.isalnum()
+
+
+def _no_break_between(prev, nxt):
+    """这两个相邻 token 之间不许断行（比 NO_LINE_START/END 更强的一层）。
+
+    用户反复反馈的「换行不对」，其实是三类具体毛病，全是**从中间断开**：
+
+    1. 行首是空格 —— 断开处正好落在 ``$...$`` 与后面的单位之间，下一行顶格
+       多一个空格，看起来像多缩进了一格；
+    2. 数字和单位分家 —— ``600`` 在行尾、``mm`` 落到下一行行首（``22``/``A``
+       同理）。数字+单位是一个整体，AI 写的物理量几乎都长这样；
+    3. 英文/型号从中间劈开 —— ``3.6V``、``R1=10`` 这类串被切开后根本读不出来。
+
+    这里按「token 对」直接禁止断点，比在 DP 里加罚分可靠：罚分只是变贵，
+    阈值一变就又排得出来了（这就是「某些版本修好了、某些版本又坏了」的根因）。
+    """
+    prev = prev or ""
+    nxt = nxt or ""
+    if not nxt:
+        return True
+    # 1. 空格不进行首
+    if not nxt.strip():
+        return True
+    # 2. ASCII 词内部不断：两侧都是字母/数字
+    if _is_ascii_word_char(prev[-1]) and _is_ascii_word_char(nxt[0]):
+        return True
+    return False
+
+
+def _strip_line(line):
+    """去掉行首尾空格：断在空格旁时，行首会多一个空格，看起来像缩进。"""
+    return (line or "").strip(" \t\u3000")
+
+
+def _no_break_across_space(tokens, i):
+    """跨一个空格判断「数字 单位」是否要粘住（tokens[i] 前是空格 token）。"""
+    if i < 2:
+        return False
+    prev = tokens[i - 1]
+    if prev and prev.strip():
+        return False
+    head = tokens[i - 2] or ""
+    cur = tokens[i] or ""
+    if not head or not cur:
+        return False
+    if _is_ascii_word_char(head[-1]) and _is_ascii_word_char(cur[0]):
+        # 只粘「短的单位/型号」（mm, A, V, kg, ms…），长英文单词照常断
+        return len(cur.strip()) <= 4
+    return False
 # 语义硬换行标记（U+2028）：worksheet 用它表达「一句话/一步算式写完，必须另起一行」。
 # 不能复用 '\n' —— _paragraphs() 把单个 '\n' 当作编辑器软换行合并掉（见下方注释），
 # 句号后就算插了 '\n' 也会被拼回同一行。这个字符只在作答排版链路里出现，
@@ -786,6 +840,11 @@ class Hand:
                 return False
             if prev and prev[-1] in NO_LINE_END:
                 return False
+            # 空格不进行首；数字与单位、ASCII 型号不从中间劈开
+            if _no_break_between(prev, tk):
+                return False
+            if _no_break_across_space(tokens, i):
+                return False
             return True
 
         def split_word_len(j):
@@ -877,18 +936,19 @@ class Hand:
             i = back[i]
         cuts.append(0)
         cuts.reverse()
-        return ["".join(tokens[cuts[k]:cuts[k + 1]]) for k in range(len(cuts) - 1)]
+        return [_strip_line("".join(tokens[cuts[k]:cuts[k + 1]]))
+                for k in range(len(cuts) - 1)]
 
     def _wrap_greedy(self, tokens, font, px, max_px):
         lines, cur = [], ""
         for tk in tokens:
             if cur and self._token_width(cur + tk, font, px) > max_px:
-                lines.append(cur)
+                lines.append(_strip_line(cur))
                 cur = tk
             else:
                 cur += tk
         if cur:
-            lines.append(cur)
+            lines.append(_strip_line(cur))
         return lines
 
     # -------------------------------------------------------- 公式支持
