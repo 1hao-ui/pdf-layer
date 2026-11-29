@@ -534,26 +534,38 @@ def test_connection(base_url=None, api_key=None, model=None, timeout=30):
             "elapsed_ms": int(round((time.perf_counter() - t0) * 1000))}
 
 
-def _crops_from_spec(spec, limit=8):
-    """从 spec 里取扫描件题干的裁剪图（data URI），最多 limit 张。"""
+def _crops_from_spec(spec, limit=16, max_bytes=4 * 1024 * 1024):
+    """从 spec 里取题目区域截图，返回 [(题号, data URI)]，按题序排列。
+
+    扫描页的截图来自 `_image_questions()`，数字版 PDF 的截图来自
+    `_pdf_question_crop()`（图只在图纸里、文字层没有）。limit/max_bytes 防止
+    一份几十题的作业把请求撑爆。
+    """
     out = []
+    total = 0
     for pg in (spec or {}).get("pages") or []:
         for q in pg.get("questions") or []:
             b64 = q.get("crop_png_base64")
-            if b64:
-                out.append("data:image/png;base64," + b64)
-                if len(out) >= limit:
-                    return out
+            if not b64:
+                continue
+            label = str(q.get("number") or q.get("id") or "")
+            out.append((label, "data:image/png;base64," + b64))
+            total += len(b64)
+            if len(out) >= limit or total >= max_bytes:
+                return out
     return out
 
 
 def _messages(prompt, spec, vision):
-    """组装 chat messages：system 提示词 + 用户题目文本（+ 扫描件截图）。
+    """组装 chat messages：system 提示词 + 用户题目文本（+ 题目区域截图）。
 
     没有截图时用纯字符串 content：纯文本模型（如 deepseek-chat）对
     ``[{type:text}]`` 这种数组形式并不都兼容，字符串最稳。
     system 只放「身份 + 服从格式」这一句：详细约束在 user 的做题提示词里，
     这里再抄一遍会互相打架。
+
+    有截图时每张前面标「第 X 题区域截图」：一张作业常常七八张图，不标题号
+    模型只能靠猜顺序对号。
     """
     sys = ("你是严谨的工科答题助手：严格按用户给的格式与约束作答，"
            "数学式写成 $...$，只输出一个 JSON 对象。")
@@ -561,8 +573,12 @@ def _messages(prompt, spec, vision):
     crops = _crops_from_spec(spec) if vision else []
     if crops:
         content = [{"type": "text", "text": text}]
-        for uri in crops:
+        for label, uri in crops:
+            content.append({"type": "text",
+                            "text": "第 %s 题区域截图：" % (label or "?")})
             content.append({"type": "image_url", "image_url": {"url": uri}})
+        content.append({"type": "text",
+                        "text": "以上截图按题号排列；图上标注的元件参数以截图为准。"})
     else:
         content = text
     return [{"role": "system", "content": sys},
@@ -587,43 +603,79 @@ def _extract_answers(text):
         except Exception as e:
             raise LlmError("模型返回的 JSON 解析失败：%s" % e, code=502)
     answers = obj.get("answers") if isinstance(obj, dict) else None
+    if isinstance(answers, list):
+        # 个别模型会把 answers 写成 [{题号, 答案}] 数组
+        fixed = {}
+        for item in answers:
+            if isinstance(item, dict):
+                key = (item.get("题号") or item.get("number") or item.get("id")
+                       or item.get("q") or item.get("question"))
+                val = (item.get("答案") or item.get("answer") or item.get("text")
+                       or item.get("content"))
+                if key is not None and val is not None:
+                    fixed[str(key)] = val
+        answers = fixed
     if not isinstance(answers, dict) or not answers:
         raise LlmError("模型 JSON 里缺少 answers 对象：%r" % str(obj)[:300],
                        code=502)
-    return {str(k): v for k, v in answers.items() if isinstance(v, str)}
+    out = {}
+    for k, v in answers.items():
+        # 以前只收 str，模型把答案写成数字/数组时会被**静默丢掉**（用户看到
+        # 「有的题目答案没了」）。这里统一转成文本，宁可变丑也不丢题。
+        if v is None:
+            continue
+        if isinstance(v, str):
+            text = v
+        elif isinstance(v, (int, float, bool)):
+            text = str(v)
+        elif isinstance(v, dict):
+            text = (v.get("text") or v.get("answer") or v.get("content")
+                    or v.get("答案"))
+            if text is None:
+                text = "".join(str(x) for x in v.values() if isinstance(x, str))
+        elif isinstance(v, (list, tuple)):
+            text = "".join(str(x) if not isinstance(x, str) else x for x in v)
+        else:
+            text = str(v)
+        if isinstance(text, str) and text.strip():
+            out[str(k)] = text
+    if not out:
+        raise LlmError("模型返回的 answers 里没有任何可用文本：%r"
+                       % str(answers)[:300], code=502)
+    return out
 
 
-def solve_worksheet(spec, prompt, vision=None, model=None):
-    """调模型给整份作业出答案，返回 {"answers": {...}, "meta": {...}}。"""
-    c = config()
-    if not c["api_key"]:
-        raise LlmError("还没有配置模型的 API Key", code=400,
-                       hint="打开「AI 设置」，选一个服务商（如 DeepSeek），"
-                            "把 API Key 粘进去保存即可")
-    use_vision = c["vision"] if vision is None else bool(vision)
-    use_model = model or c["model"]
-    url = c["base_url"] + "/chat/completions"
-    thinking = c.get("thinking") or DEFAULT_THINKING
-    extra = thinking_body(c["provider"], thinking)
-    payload = {
-        "model": use_model,
-        "messages": _messages(prompt, spec, use_vision),
-        "max_tokens": c["max_tokens"],
-        "response_format": {"type": "json_object"},
-    }
-    # 思考模式下 temperature 常被模型拒绝（部分只允许默认值），干脆不传
-    if thinking == "off":
-        payload["temperature"] = 0.2
-    payload.update(extra)
-    thinking_sent = bool(extra)
+_VAGUE_END_RE = re.compile(
+    r"(?:按图代入|如上|同上|略|按上述|代入即可|依此类推|同前|照此计算)[。．\.\s]*$")
+_VAGUE_BODY_RE = re.compile(r"由.{0,12}(?:可|即)得|可解得|可求出|求出即可")
 
-    headers = _headers(c["api_key"], c["base_url"])
-    t0 = time.perf_counter()
+
+def looks_vague(text):
+    """答案是不是「由某某可解得」这类占位语（没有落到具体结果）。
+
+    提示词已经禁止占位语，但模型偶尔还是偷懒；这里只做检测，交给上层提示用户
+    重答（不擅自删答案）。
+    """
+    t = (text or "").strip()
+    if not t:
+        return True
+    if _VAGUE_END_RE.search(t):
+        return True
+    if _VAGUE_BODY_RE.search(t) and not re.search(r"\d", t):
+        return True
+    return False
+
+
+def _post_with_retry(payload, headers, c):
+    """发请求；遇到「服务商不认某个参数」就摘掉该参数重试（最多 4 次）。"""
+    thinking_sent = bool(payload.get("thinking") or payload.get("enable_thinking")
+                         or payload.get("reasoning")
+                         or payload.get("thinking_config"))
     last_err = None
     for _attempt in range(4):
         try:
-            resp = _post_json(url, payload, headers, c["timeout"])
-            break
+            return _post_json(c["base_url"] + "/chat/completions", payload,
+                              headers, c["timeout"]), thinking_sent
         except LlmError as e:
             last_err = e
             msg = str(e).lower()
@@ -654,8 +706,45 @@ def solve_worksheet(spec, prompt, vision=None, model=None):
                 changed = True
             if not changed:
                 raise
-    else:
-        raise last_err
+    raise last_err
+
+
+def _question_table(spec):
+    """{题号: 题目 dict}（同时用题号与 id 作键），用于查漏题。"""
+    out = {}
+    for pg in (spec or {}).get("pages") or []:
+        for q in pg.get("questions") or []:
+            for key in (q.get("number"), q.get("id")):
+                if key not in (None, ""):
+                    out[str(key)] = q
+    return out
+
+
+def solve_worksheet(spec, prompt, vision=None, model=None, repair=True):
+    """调模型给整份作业出答案，返回 {"answers": {...}, "meta": {...}}。"""
+    c = config()
+    if not c["api_key"]:
+        raise LlmError("还没有配置模型的 API Key", code=400,
+                       hint="打开「AI 设置」，选一个服务商（如 DeepSeek），"
+                            "把 API Key 粘进去保存即可")
+    use_vision = c["vision"] if vision is None else bool(vision)
+    use_model = model or c["model"]
+    thinking = c.get("thinking") or DEFAULT_THINKING
+    extra = thinking_body(c["provider"], thinking)
+    payload = {
+        "model": use_model,
+        "messages": _messages(prompt, spec, use_vision),
+        "max_tokens": c["max_tokens"],
+        "response_format": {"type": "json_object"},
+    }
+    # 思考模式下 temperature 常被模型拒绝（部分只允许默认值），干脆不传
+    if thinking == "off":
+        payload["temperature"] = 0.2
+    payload.update(extra)
+
+    headers = _headers(c["api_key"], c["base_url"])
+    t0 = time.perf_counter()
+    resp, thinking_sent = _post_with_retry(payload, headers, c)
     try:
         choice = resp["choices"][0]
         text = choice["message"]["content"]
@@ -673,9 +762,53 @@ def solve_worksheet(spec, prompt, vision=None, model=None):
                  "tokens，可以调得更大或改回「自动」；也可以先用 --page 分页、"
                  "减少一次作答的题量")
     answers = _extract_answers(text)
+
+    # 漏题补救：模型偶尔少答几题（长答案时更容易），以前就是「有的题目答案
+    # 直接没了」。这里查漏，最多补一轮——只把漏掉的题（含截图）再问一次。
+    table = _question_table(spec)
+    order = []
+    for pg in (spec or {}).get("pages") or []:
+        for q in pg.get("questions") or []:
+            num = str(q.get("number") or q.get("id") or "")
+            if num and num not in order:
+                order.append(num)
+
+    def _hit(num):
+        for key in (num, "Q" + num, num.lstrip("Q")):
+            if key in answers and str(answers[key]).strip():
+                return True
+        return False
+
+    missing = [n for n in order if not _hit(n)]
+    repaired = []
+    if repair and missing and len(missing) <= 12:
+        try:
+            import ai_prompt
+            sub = {"pages": [{"page": 0, "width_pt": 595, "height_pt": 842,
+                              "questions": [table[n] for n in missing
+                                            if n in table]}]}
+            sub_payload = dict(payload)
+            sub_payload["messages"] = _messages(
+                ai_prompt.worksheet_prompt(sub), sub, use_vision)
+            sub_resp, _sent = _post_with_retry(sub_payload, headers, c)
+            sub_text = (sub_resp["choices"][0]["message"] or {}).get("content") or ""
+            for k, v in _extract_answers(sub_text).items():
+                key = str(k).lstrip("Q")
+                if key in missing and not _hit(key):
+                    answers[key] = v
+                    repaired.append(key)
+            missing = [n for n in order if not _hit(n)]
+        except Exception:
+            # 补答失败不影响主流程：把漏题如实报给上层
+            pass
+
+    vague = [k for k, v in answers.items() if looks_vague(v)]
     usage = resp.get("usage") or {}
     return {
         "answers": answers,
+        "vague": vague,
+        "missing": missing,
+        "repaired": repaired,
         "meta": {
             "model": use_model,
             "base_url": c["base_url"],
@@ -683,12 +816,16 @@ def solve_worksheet(spec, prompt, vision=None, model=None):
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),
             "vision": use_vision,
+            "crops": len(_crops_from_spec(spec)) if use_vision else 0,
             "raw_chars": len(text or ""),
             "finish_reason": finish,
             "thinking": thinking,
             "thinking_applied": thinking_sent,
             "timeout_s": c["timeout"],
             "max_tokens": int(payload.get("max_tokens") or c["max_tokens"]),
+            "vague_questions": vague,
+            "missing_questions": missing,
+            "repaired_questions": repaired,
         },
     }
 
