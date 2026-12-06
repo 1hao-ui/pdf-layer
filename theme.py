@@ -61,6 +61,7 @@ __all__ = [
     "SIZES",
     "SPACING",
     "RADIUS",
+    "MOTION",
     "STYLES",
     "FONT_CANDIDATES",
     "MONO_CANDIDATES",
@@ -70,6 +71,10 @@ __all__ = [
     "available",
     "set_dpi_aware",
     "resolve_font_family",
+    "motion_enabled",
+    "motion_ms",
+    "gradient_color",
+    "gradient_line",
     "BeachStrip",
     "paint_sea",
 ]
@@ -90,92 +95,115 @@ except Exception:  # 无 tkinter 的解释器（精简版/嵌入式）也能 imp
     TKINTER_OK = False
 
 
-# --------------------------------------------------------------------------- 设计令牌：色板
-# 命名是一套「语义色」，不写死控件：改主题只改这里。
-#
-# 主题：沙滩（Beach）—— 浅色是「晴日海滩」，深色是「夜海」。
-#   沙   #F6EDDD  页面底色（晒暖的沙）
-#   泡沫 #FFFCF4  卡片 / 面板（浪花白）
-#   海   #0C7F8B  主色（礁湖青），只给主操作与选中
-#   珊瑚 #DE6A55  警示 / 破坏性操作
-#   浮木 #322C24  正文文字（深木色，比纯黑软）
-#   画布 #D5E7E6  预览区（浅海），衬托暖白纸面
+# --------------------------------------------------------------------------- 设计系统：色板
+# 设计目标：暖调奶油浅色系 —— 有色彩对比、柔和协调的现代桌面工具观感。
+# 不靠描边堆框，靠「暖浅底 → 纯白卡片 → 彩色 tint」三级明度分层；
+# 饱和色只出现在小面积（按钮、状态点、竖条、图标），大面积永远是浅色。
+#   页面底 #FBF9F6  卡片 #FFFFFF（纯白作明度锚点）
+#   分区 tint：奶油 #FFF6EC / 鼠尾草 #EDF3EA / 藕粉 #FBEEF0（同屏 ≤ 3 种）
+#   主色 #C97B4E（赤陶橙）  边框 #EDE5DA  文字 #3A322C / #8A7B6D / #B5A89B
+#   语义：成功 #6E9E78 / 提示 #C9A227 / 危险 #D9675C（均降饱和、与浅底协调）
 PALETTE_LIGHT = {
-    # 底层（大面）
-    "bg": "#F6EDDD",            # 页面背景（窗口底色，暖沙）
-    "card": "#FFFCF4",          # 卡片 / 面板（浪花白）
-    "card_alt": "#F8EFDE",      # 卡片内的浅色块、表头、只读底
-    "sidebar": "#F1E4CF",       # 左侧栏底色（沙丘，卡片叠在上面）
-    "toolbar": "#FFFCF4",       # 顶栏
-    "panel": "#FFFCF4",         # 工具条/状态栏底色（兼容 gui 的 panel 键）
-    "log": "#FFFCF4",           # 日志栏
-    "canvas": "#D5E7E6",        # 画布工作区（浅海，衬托暖白纸）
-    "canvas_dot": "#BFD6D3",    # 画布点阵网格（比 canvas 略深，别抢纸）
-    "track": "#EDE0CA",         # 进度条 / 滑杆 / 空状态轨道
-    # 线
-    "border": "#E7D9C2",        # 1px 常规边框
-    "border_strong": "#D6C4A6",  # 需要强调的边框（输入框、次级按钮）
-    # 文字
-    "text": "#322C24",          # 正文（浮木色）
-    "muted": "#7B7061",         # 次要文字 / 说明
-    "faint": "#A99C86",         # 占位、禁用、极次要
-    "on_accent": "#FFFFFF",     # 主色/深色块上的文字
-    # 品牌与状态
-    "accent": "#0C7F8B",        # 主色（礁湖青）
-    "accent_hover": "#0A6C77",
-    "accent_pressed": "#085A64",
-    "accent_soft": "#DBEFEE",   # 主色浅底（选中、标签、强调块）
-    "success": "#2E9B6B",
-    "success_soft": "#E2F2E7",
-    "danger": "#DE6A55",        # 警示 / 破坏性操作（珊瑚）
-    "danger_hover": "#C8553F",
-    "danger_soft": "#FAE6DE",
-    # 交互态（selection 是"选中底色"，配白字；gui 的列表/输入框选中都用它）
-    "hover": "#F2E6D2",
-    "pressed": "#E9DAC1",
-    "selection": "#0C7F8B",
-    # 纸张（A4 预览）：纸永远是白的，纸上的字/字迹要固定用 paper_ink，
-    # 不能跟着深色模式变亮（否则深色下白纸上的浅字看不见）。
-    "paper": "#FFFDF8",         # 暖白纸（不是纯白，像晒过的纸）
-    "paper_edge": "#E4D6BD",
-    "paper_ink": "#27231C",
-    "shadow": "#6A5B45",        # 阴影基色（Canvas 画阴影时自己加 alpha）
+    # ---- 底层（大面）----
+    "bg": "#FBF9F6",            # 页面背景（暖浅底）
+    "card": "#FFFFFF",          # 卡片 / 面板（纯白锚点）
+    "card_alt": "#FFF6EC",      # 卡片内浅色块、表头、只读底（奶油）
+    "sidebar": "#FFF6EC",       # 左侧栏（奶油 tint）
+    "toolbar": "#FFFFFF",       # 顶栏
+    "panel": "#FFFFFF",         # 工具条 / 状态栏
+    "log": "#FDFBF8",           # 日志栏（比页面底再浅一点）
+    "canvas": "#F6F1EA",        # 画布工作区（暖调，衬托白纸）
+    "canvas_dot": "#E8DFD3",    # 画布点阵
+    "track": "#F0E7DC",         # 进度条 / 滑杆 / 空状态轨道
+    # ---- 线 ----
+    "border": "#EDE5DA",        # 1px 暖调常规边框
+    "border_strong": "#DFD3C4",  # 需要强调的边框
+    # ---- 文字（暖棕灰，不用纯黑、不用偏蓝的冷灰）----
+    "text": "#3A322C",          # 正文
+    "muted": "#8A7B6D",         # 次要文字 / 说明
+    "faint": "#B5A89B",         # 占位、禁用
+    "on_accent": "#FFFFFF",     # 强调色上的文字
+    # ---- 品牌与状态 ----
+    "accent": "#C97B4E",        # 主色（赤陶橙），仅用于主按钮/选中/焦点/状态点
+    "accent_hover": "#BB6E42",
+    "accent_pressed": "#A75F38",
+    "accent_soft": "#FBEEE4",   # 主色 10% 底（选中、标签、chip）
+    "success": "#6E9E78",       # 成功（鼠尾草绿）
+    "success_soft": "#EDF3EA",
+    "warn": "#C9A227",          # 提示（芥末黄，与主色拉开色相）
+    "warn_soft": "#FAF4DE",
+    "danger": "#D9675C",        # 危险 / 破坏性操作（暖珊瑚）
+    "danger_hover": "#C4574D",
+    "danger_soft": "#FBEEF0",
+    # ---- 分区 tint（同屏最多取 3 种）----
+    "tint_cream": "#FFF6EC",    # 题目列表、选中态
+    "tint_sage": "#EDF3EA",     # 缩略图、预览辅助
+    "tint_rose": "#FBEEF0",     # 答案编辑、提示区
+    # ---- 交互态 ----
+    "hover": "#F7F1E9",
+    "pressed": "#F0E6DA",
+    "selection": "#F7E3D3",
+    "ring": "#F0D9C6",          # focus 柔光圈外圈（主色的浅一档）
+    # ---- 提示层 ----
+    "toast_bg": "#FFFFFF",
+    "toast_border": "#EFE4D6",
+    "chip_bg": "#F3ECE3",       # 低调小 chip（实时叠加 / 未保存）
+    "chip_fg": "#8A7B6D",
+    # ---- 渐变点缀（全界面仅一处：主按钮/顶栏细线）----
+    "grad_from": "#D89A6A",
+    "grad_to": "#C97B4E",
+    # ---- 纸张（A4 预览）----
+    "paper": "#FFFFFF",
+    "paper_edge": "#E7DED1",
+    "paper_ink": "#3A322C",
+    "shadow": "#966E50",        # 阴影基色（暖味柔阴影，Canvas 自己加 alpha）
 }
 
-# 深色：夜海 —— 月光下的沙滩：暖黑沙 + 深海青 + 月光青
-# 注意别做成冷蓝灰：夜景的「沙」要暖，「海」要深，主色只留一点点月光。
+# 深色：暖调深咖（不换色相，只整体压暗 + 主色提亮一档）
 PALETTE_DARK = {
-    "bg": "#1D1712",            # 夜里的沙（暖黑）
-    "card": "#2A2118",          # 浮木卡片
-    "card_alt": "#241C15",
-    "sidebar": "#17110D",       # 背光的沙丘
-    "toolbar": "#241C16",
-    "panel": "#241C16",
-    "log": "#241C16",
-    "canvas": "#0B2A30",        # 深海夜
-    "canvas_dot": "#234045",
-    "track": "#3A2E22",
-    "border": "#3A2E22",
-    "border_strong": "#4E3E2C",
-    "text": "#F4E9D6",          # 月光下的沙白
-    "muted": "#B7A68C",
-    "faint": "#8C7B63",
+    "bg": "#1B1815",
+    "card": "#232019",
+    "card_alt": "#2A251E",
+    "sidebar": "#1F1C18",
+    "toolbar": "#232019",
+    "panel": "#232019",
+    "log": "#232019",
+    "canvas": "#17140F",
+    "canvas_dot": "#332D25",
+    "track": "#332C24",
+    "border": "#38312A",
+    "border_strong": "#4A4038",
+    "text": "#EFE7DC",
+    "muted": "#A99C8C",
+    "faint": "#7A6F63",
     "on_accent": "#FFFFFF",
-    "accent": "#5CC9C4",        # 月光青
-    "accent_hover": "#7ADBD5",
-    "accent_pressed": "#45B0AB",
-    "accent_soft": "#1B3A3A",
-    "success": "#6FD39B",
-    "success_soft": "#17352A",
-    "danger": "#F08A78",
-    "danger_hover": "#E0695A",
-    "danger_soft": "#3D2620",
-    "hover": "#32271C",
-    "pressed": "#2A2118",
-    "selection": "#24504F",
-    "paper": "#FFF8EA",         # 纸永远是暖白的（深色界面里更亮眼）
-    "paper_edge": "#3A2E22",
-    "paper_ink": "#241F17",
+    "accent": "#D98A5C",
+    "accent_hover": "#E59A6C",
+    "accent_pressed": "#C47649",
+    "accent_soft": "#3A2A20",
+    "success": "#7FB08A",
+    "success_soft": "#1F2A21",
+    "warn": "#D7B44A",
+    "warn_soft": "#2E2718",
+    "danger": "#E28078",
+    "danger_hover": "#EE9188",
+    "danger_soft": "#33211F",
+    "tint_cream": "#2A2118",
+    "tint_sage": "#1F271F",
+    "tint_rose": "#2B1F1F",
+    "hover": "#2B251D",
+    "pressed": "#332C22",
+    "selection": "#452F22",
+    "ring": "#4A3324",
+    "toast_bg": "#232019",
+    "toast_border": "#3B332A",
+    "chip_bg": "#2C2519",
+    "chip_fg": "#A99C8C",
+    "grad_from": "#E0A57A",
+    "grad_to": "#D98A5C",
+    "paper": "#FFFFFF",
+    "paper_edge": "#3B332A",
+    "paper_ink": "#3A322C",
     "shadow": "#000000",
 }
 
@@ -184,15 +212,17 @@ PALETTE = PALETTE_LIGHT  # 默认浅色
 
 # --------------------------------------------------------------------------- 设计令牌：字号 / 间距 / 圆角
 # 字号单位 pt（Tk 正数 = 磅值）；小数磅值会换算成等值像素，见 _size_value()。
+# 规范：标题 14px / 正文 13px / 辅助 12px（96dpi 下 1px = 0.75pt），
+# 字重只用 400 与 500，不用粗黑体堆层级。
 SIZES = {
-    "h1": 15.0,        # 页面级标题 / 顶栏主标题
-    "section": 10.5,   # 卡片标题（SectionHeader）
-    "body": 10.0,      # 正文
-    "value": 10.0,     # 数值（加粗，和正文同号）
-    "muted": 9.0,      # 次要说明
-    "mono": 9.0,       # 日志/数值等宽字
-    "tab": 10.0,       # Notebook 标签
-    "button": 10.0,    # 按钮文字
+    "h1": 10.5,        # 页面级标题 14px
+    "section": 9.75,   # 卡片标题 13px（500 字重）
+    "body": 9.75,      # 正文 13px
+    "value": 9.75,     # 数值（与正文同号）
+    "muted": 9.0,      # 次要说明 12px
+    "mono": 8.25,      # 日志/数值等宽字 11px
+    "tab": 9.75,       # Notebook 标签
+    "button": 9.75,    # 按钮文字
 }
 
 # 间距基线：8 / 6（控件内边距），卡片留白 12/10，行距 6。
@@ -212,8 +242,14 @@ SPACING = {
     "field_label_gap": 8,      # 标签到控件的间距
 }
 
-# ttk 不做圆角，这里只给 Canvas / PIL 效果图统一参考值。
-RADIUS = {"window": 12, "card": 8, "control": 6, "chip": 4, "page": 3}
+# 圆角分级（全局一致，子容器半径不大于父容器）。ttk 本身不做圆角，
+# 这里给 Canvas / PIL 绘制的卡片、气泡、缩略图统一参考值。
+RADIUS = {"window": 16, "card": 12, "control": 8, "chip": 6, "page": 3}
+
+# 动效时长（ms）。Tk 没有 CSS transition，这里的值给 Canvas 自绘控件
+# （题目卡片上浮、toast 淡出、缩放气泡）当帧间隔/总时长用。
+# 尊重系统「减少动态效果」：检测到就整体置 0（见 motion_enabled()）。
+MOTION = {"fast": 120, "base": 160, "slow": 200, "step": 16}
 
 
 # --------------------------------------------------------------------------- 语义样式名
@@ -386,6 +422,7 @@ def tokens_for(dark=False, root=None):
         "SIZES": dict(SIZES),
         "SPACING": dict(SPACING),
         "RADIUS": dict(RADIUS),
+        "MOTION": dict(MOTION),
         "STYLES": styles,
         "styles": styles,
         "TK": tk_tokens,
@@ -592,8 +629,20 @@ def _configure_styles(style, palette, fonts):
 
     # 顶栏品牌名 / 小胶囊标签（不跟容器变体走）
     c("Brand.TLabel", background=pal["toolbar"], foreground=accent, font=h1)
-    c("Chip.TLabel", background=accent_soft, foreground=accent, font=muted_f,
+    c("Chip.TLabel", background=pal["accent_soft"], foreground=accent, font=muted_f,
       padding=(7, 2))
+    # 低调小 chip（「实时叠加 / 未保存」这类状态标记）：暖灰底 + 次文字色
+    c("Quiet.Chip.TLabel", background=pal.get("chip_bg", pal["card_alt"]),
+      foreground=pal.get("chip_fg", pal["muted"]), font=muted_f, padding=(7, 2))
+    c("Card.Quiet.Chip.TLabel", background=pal.get("chip_bg", pal["card_alt"]),
+      foreground=pal.get("chip_fg", pal["muted"]), font=muted_f, padding=(7, 2))
+    # 语义色 chip（成功 / 提示 / 危险），都是浅底 + 语义色字
+    c("Success.Chip.TLabel", background=pal["success_soft"],
+      foreground=pal["success"], font=muted_f, padding=(7, 2))
+    c("Warn.Chip.TLabel", background=pal.get("warn_soft", pal["card_alt"]),
+      foreground=pal.get("warn", pal["text"]), font=muted_f, padding=(7, 2))
+    c("Danger.Chip.TLabel", background=pal["danger_soft"],
+      foreground=pal["danger"], font=muted_f, padding=(7, 2))
 
     # 卡片内标题用 "Card.SectionHeader.TLabel"，深色下不会露出灰底
 
@@ -627,7 +676,7 @@ def _configure_styles(style, palette, fonts):
       lightcolor=[("pressed", accent_pressed), ("active", accent_hover)],
       darkcolor=[("pressed", accent_pressed), ("active", accent_hover)])
 
-    # 幽灵按钮：默认无边框、低强调，hover 出浅底
+    # 幽灵按钮：默认无边框、低强调，hover 出浅奶油底
     c("Ghost.TButton", background=card, foreground=pal["muted"], font=body,
       bordercolor=card, lightcolor=card, darkcolor=card,
       borderwidth=0, relief="flat", padding=(10, 5), focusthickness=0)
@@ -669,6 +718,17 @@ def _configure_styles(style, palette, fonts):
       bordercolor=[("active", pal["card_alt"])],
       lightcolor=[("active", pal["card_alt"])],
       darkcolor=[("active", pal["card_alt"])])
+
+    # ---- 焦点光圈（键盘 Tab 全程可见）-----------------------------------
+    # 统一规则：拿到焦点时把边框加粗到 2px 并用主色，等于 2px 柔光圈；
+    # 失焦回到 1px 中性边。clam 没有 box-shadow，用"加粗边框 + 主色"等效。
+    for _name in ("TButton", "Accent.TButton", "Ghost.TButton",
+                  "Danger.TButton", "Tool.TButton", "TEntry", "TCombobox",
+                  "TSpinbox"):
+        m(_name, borderwidth=[("focus", 2), ("!focus", 1)],
+          bordercolor=[("focus", accent)],
+          lightcolor=[("focus", accent)], darkcolor=[("focus", accent)],
+          focusthickness=[("focus", 1)])
 
     # ---- 输入类 ----------------------------------------------------------
     c("TEntry", fieldbackground=card, background=card, foreground=pal["text"],
@@ -773,13 +833,20 @@ def _configure_styles(style, palette, fonts):
 
     # ---- 分隔线 / 滚动条 -------------------------------------------------
     c("TSeparator", background=pal["border"])
+    # 滚动条细窄化：width/arrowsize 压到 10px，滑块用暖灰、轨道透明感
     c("TScrollbar", background=pal["border_strong"], troughcolor=pal["bg"],
-      bordercolor=pal["bg"], arrowcolor=pal["muted"],
+      bordercolor=pal["bg"], arrowcolor=pal["faint"],
       lightcolor=pal["border_strong"], darkcolor=pal["border_strong"],
-      gripcount=0)
+      gripcount=0, width=10, arrowsize=10)
     m("TScrollbar",
       background=[("active", pal["muted"]), ("pressed", pal["muted"])],
       arrowcolor=[("active", pal["text"])])
+    for _orient in ("Vertical", "Horizontal"):
+        c("%s.TScrollbar" % _orient, background=pal["border_strong"],
+          troughcolor=pal["bg"], bordercolor=pal["bg"],
+          arrowcolor=pal["faint"], lightcolor=pal["border_strong"],
+          darkcolor=pal["border_strong"], gripcount=0, width=10,
+          arrowsize=10)
 
     # ---- 输入框内嵌下拉列表（经典 Listbox，靠 option_add 管，这里兜底）----
     try:
@@ -836,6 +903,68 @@ def apply_theme(root=None, dark=False):
         tokens["ERROR"] = "ttk 样式配置失败：%s: %s" % (type(exc).__name__, exc)
 
     return tokens
+
+
+# --------------------------------------------------------------------------- 动效 / 渐变
+def motion_enabled():
+    """系统是否允许动画。
+
+    Windows 的「减少动态效果」写在
+    HKCU\\Control Panel\\Desktop\\WindowMetrics\\MinAnimate（"0" = 关闭动画）。
+    读不到（非 Windows / 无权限）时按「允许」处理。
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import winreg
+    except Exception:
+        return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Control Panel\Desktop\WindowMetrics") as key:
+            value, _kind = winreg.QueryValueEx(key, "MinAnimate")
+        return str(value).strip() not in ("0", "")
+    except Exception:
+        return True
+
+
+def motion_ms(key="base", root=None):
+    """取动效时长；系统关闭动画时返回 0。"""
+    if not motion_enabled():
+        return 0
+    return int(MOTION.get(key, MOTION["base"]))
+
+
+def gradient_color(palette, t):
+    """主按钮/顶栏细线用的单条渐变取样：t=0 浅端，t=1 深端。"""
+    pal = palette or PALETTE_LIGHT
+    return _mix_color(pal.get("grad_from", pal.get("accent", "#C97B4E")),
+                      pal.get("grad_to", pal.get("accent", "#C97B4E")),
+                      max(0.0, min(1.0, float(t))))
+
+
+def gradient_line(canvas, x0, y, x1, palette=None, height=2, steps=48,
+                  tags=("gradline",)):
+    """画一条横向渐变的细线（全界面唯一的渐变点缀）。
+
+    Tk 没有渐变填充，这里按 steps 段用扁矩形拼出连续过渡；调用方负责
+    canvas.delete("gradline") 清理。
+    """
+    pal = palette or PALETTE_LIGHT
+    if canvas is None or x1 <= x0:
+        return []
+    ids = []
+    step = (x1 - x0) / float(max(1, steps))
+    for i in range(max(1, steps)):
+        sx = x0 + i * step
+        color = gradient_color(pal, (i + 0.5) / max(1, steps))
+        try:
+            ids.append(canvas.create_rectangle(
+                sx, y, sx + step + 1, y + height, fill=color,
+                outline=color, width=0, tags=tags))
+        except Exception:
+            break
+    return ids
 
 
 # --------------------------------------------------------------------------- 装饰：沙滩条

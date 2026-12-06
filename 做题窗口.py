@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+#  -*- coding: utf-8 -*-
 """做题窗口.py — 独立的「手写作业作答」窗口（绝不启动生成器 GUI）。
 
 用途
@@ -88,6 +88,13 @@ DEFAULT_SIZE_PT = 12.4
 LINE_RATIO = 1.85
 APP_VERSION = "2.0"
 
+# 手动换行标记（与 hwrender 的断行标记一致）。
+# 编辑器里用可见符号显示，提交时换回控制字符——Text 控件画不出 U+2028/9。
+_WRAP_HARD = "\u2028"      # 必定另起一行
+_WRAP_SOFT = "\u2029"      # 优先在此断行（空间够时仍可能不断）
+_WRAP_HARD_GLYPH = "⏎"
+_WRAP_SOFT_GLYPH = "↵"
+
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
 LIVE_DEBOUNCE_MS = 450
@@ -97,6 +104,22 @@ MIN_RECT_W_PT = 20.0
 MIN_RECT_H_PT = 14.0
 
 ALIGN_LABELS = {"左对齐": "left", "居中": "center", "右对齐": "right"}
+
+
+def wraps_to_display(text):
+    """数据 → 编辑器显示：控制字符换成可见的小图标。"""
+    if not text:
+        return ""
+    return (text.replace(_WRAP_HARD, _WRAP_HARD_GLYPH)
+                .replace(_WRAP_SOFT, _WRAP_SOFT_GLYPH))
+
+
+def wraps_from_display(text):
+    """编辑器显示 → 数据：图标换回控制字符。"""
+    if not text:
+        return ""
+    return (text.replace(_WRAP_HARD_GLYPH, _WRAP_HARD)
+                .replace(_WRAP_SOFT_GLYPH, _WRAP_SOFT))
 
 # 常用笔色（与 gui.py 的 INK_PRESETS 保持一致；做题窗口不 import gui）
 INK_PRESETS = (
@@ -173,15 +196,23 @@ _enable_dpi()
 # 主题 / 内置兜底色板
 # ======================================================================
 FALLBACK_PALETTE = {
-    "bg": "#F7F8FA", "card": "#FFFFFF", "card_alt": "#F2F4F8",
-    "sidebar": "#F2F4F8", "toolbar": "#FFFFFF", "log": "#FFFFFF",
-    "canvas": "#E9EBF2", "border": "#E6E8EF", "border_strong": "#D7DAE3",
-    "text": "#1F2430", "muted": "#6B7280", "faint": "#9AA1AE",
-    "accent": "#4F6BED", "accent_hover": "#3F59D6",
-    "accent_soft": "#EEF1FE", "on_accent": "#FFFFFF",
-    "danger": "#E5484D", "danger_soft": "#FDECEC",
-    "selection": "#E3E8FC", "paper": "#FFFFFF", "paper_ink": "#1F2430",
-    "success": "#22A06B",
+    "bg": "#FBF9F6", "card": "#FFFFFF", "card_alt": "#FFF6EC",
+    "sidebar": "#FFF6EC", "toolbar": "#FFFFFF", "log": "#FDFBF8",
+    "canvas": "#F6F1EA", "border": "#EDE5DA", "border_strong": "#DFD3C4",
+    "text": "#3A322C", "muted": "#8A7B6D", "faint": "#B5A89B",
+    "accent": "#C97B4E", "accent_hover": "#BB6E42",
+    "accent_pressed": "#A75F38", "accent_soft": "#FBEEE4",
+    "on_accent": "#FFFFFF",
+    "success": "#6E9E78", "success_soft": "#EDF3EA",
+    "warn": "#C9A227", "warn_soft": "#FAF4DE",
+    "danger": "#D9675C", "danger_hover": "#C4574D", "danger_soft": "#FBEEF0",
+    "tint_cream": "#FFF6EC", "tint_sage": "#EDF3EA", "tint_rose": "#FBEEF0",
+    "hover": "#F7F1E9", "pressed": "#F0E6DA", "selection": "#F7E3D3",
+    "ring": "#F0D9C6", "toast_bg": "#FFFFFF", "toast_border": "#EFE4D6",
+    "chip_bg": "#F3ECE3", "chip_fg": "#8A7B6D",
+    "grad_from": "#D89A6A", "grad_to": "#C97B4E",
+    "paper": "#FFFFFF", "paper_edge": "#E7DED1", "paper_ink": "#3A322C",
+    "shadow": "#966E50",
 }
 FALLBACK_STYLES = {
     "frame": "TFrame", "card": "Card.TFrame", "toolbar": "Toolbar.TFrame",
@@ -193,6 +224,10 @@ FALLBACK_STYLES = {
     "accent_button": "Accent.TButton", "ghost_button": "Ghost.TButton",
     "entry": "TEntry", "combobox": "TCombobox", "spinbox": "TSpinbox",
     "separator": "TSeparator", "scrollbar": "TScrollbar",
+    "quiet_chip": "Quiet.Chip.TLabel",
+    "success_chip": "Success.Chip.TLabel",
+    "warn_chip": "Warn.Chip.TLabel",
+    "danger_chip": "Danger.Chip.TLabel",
 }
 
 
@@ -244,6 +279,13 @@ def _fallback_tokens(root):
         st.configure("TSpinbox", fieldbackground=pal["card"],
                      foreground=pal["text"], padding=3)
         st.configure("TSeparator", background=pal["border"])
+        for _name, _bg, _fg in (
+                ("Quiet.Chip.TLabel", pal["chip_bg"], pal["chip_fg"]),
+                ("Success.Chip.TLabel", pal["success_soft"], pal["success"]),
+                ("Warn.Chip.TLabel", pal["warn_soft"], pal["warn"]),
+                ("Danger.Chip.TLabel", pal["danger_soft"], pal["danger"])):
+            st.configure(_name, background=_bg, foreground=_fg, padding=(7, 2),
+                         font=("Microsoft YaHei UI", 9))
         st.configure("TScrollbar", background=pal["border"],
                      troughcolor=pal["card"], arrowcolor=pal["text"],
                      relief="flat")
@@ -275,6 +317,92 @@ def _tk_pal(tokens, key, default=""):
         return FALLBACK_PALETTE.get(key, default)
 
 
+class _InkDot(tk.Canvas):
+    """低饱和笔色小圆点（选中加一圈强调色环），替代原来的高饱和色块按钮。"""
+
+    def __init__(self, master, rgb, label, family, pal, on_pick):
+        bg = (pal or {}).get("card", "#FFFFFF")
+        super().__init__(master, width=26, height=26, highlightthickness=0,
+                         bd=0, bg=bg, cursor="hand2")
+        self._rgb = rgb
+        self._label = label
+        self._family = family or "Microsoft YaHei UI"
+        self._pal = dict(pal or {})
+        self._sel = False
+        self._tip = None
+        self.bind("<Button-1>", lambda e: on_pick(self._rgb))
+        self.bind("<Enter>", lambda e: self.redraw(hover=True))
+        self.bind("<Leave>", lambda e: self.redraw(hover=False))
+        self.redraw()
+
+    def set_palette(self, pal):
+        self._pal = dict(pal or {})
+        try:
+            self.configure(bg=self._pal.get("card", "#FFFFFF"))
+        except Exception:
+            pass
+        self.redraw()
+
+    def set_selected(self, sel):
+        self._sel = bool(sel)
+        self.redraw()
+
+    def redraw(self, hover=False):
+        """只画圆点：选中加一圈强调色环，悬停加深描边；名称走 tooltip。"""
+        try:
+            self.delete("all")
+            pal = self._pal
+            accent = pal.get("accent", "#3B6EF5")
+            border = pal.get("border", "#E5E7EB")
+            text = pal.get("text", "#1F2329")
+            if self._sel:
+                self.create_oval(3, 3, 23, 23, outline=accent, width=2)
+                self.create_oval(8, 8, 18, 18, fill=_hex(self._rgb),
+                                 outline="")
+            else:
+                self.create_oval(5, 5, 21, 21, fill=_hex(self._rgb),
+                                 outline=(text if hover else border))
+            self._show_tip() if hover else self._hide_tip()
+        except Exception:
+            pass
+
+    def _show_tip(self):
+        try:
+            if self._tip is not None:
+                return
+            tip = tk.Toplevel(self)
+            tip.wm_overrideredirect(True)
+            tk.Label(tip, text=self._label, padx=6, pady=2,
+                     bg=self._pal.get("text", "#1F2329"),
+                     fg=self._pal.get("card", "#FFFFFF"),
+                     font=(self._family, 8)).pack()
+            x = self.winfo_rootx()
+            y = self.winfo_rooty() + 24
+            tip.wm_geometry("+%d+%d" % (x, y))
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide_tip(self):
+        try:
+            if self._tip is not None:
+                self._tip.destroy()
+        except Exception:
+            pass
+        self._tip = None
+
+
+def _round_rect(canvas, x0, y0, x1, y1, r, **kw):
+    """Canvas 圆角矩形（ttk 不做圆角，这里用平滑多边形近似）。"""
+    r = max(0.0, min(float(r), (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    if r <= 0.5:
+        return canvas.create_rectangle(x0, y0, x1, y1, **kw)
+    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r,
+           x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+           x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=12, **kw)
+
+
 # ======================================================================
 # 两行卡片式题目列表
 # ======================================================================
@@ -284,11 +412,15 @@ class _QuestionList(ttk.Frame):
     （不依赖生成器窗口模块；tk.Listbox 画不了双行和左侧主色条。）
     """
 
-    def __init__(self, master, on_select=None, rows=6, dpi_scale=1.0):
+    def __init__(self, master, on_select=None, rows=6, dpi_scale=1.0,
+                 on_empty_action=None):
         super().__init__(master)
         self.on_select = on_select
+        self.on_empty_action = on_empty_action
         self._items = []
         self._selected = None
+        self._hover = None
+        self._hover_rect = None
         self._pal = {}
         self._rows = max(1, int(rows))
         self._dpi = max(1.0, float(dpi_scale or 1.0))
@@ -305,6 +437,9 @@ class _QuestionList(ttk.Frame):
         self._canvas.bind("<Configure>", lambda e: self.redraw())
         self._canvas.bind("<Button-1>", self._on_click)
         self._canvas.bind("<MouseWheel>", self._on_wheel)
+        # hover：卡片上浮 2px + 阴影加深 + 主色细描边（Canvas 自绘才做得到）
+        self._canvas.bind("<Motion>", self._on_motion)
+        self._canvas.bind("<Leave>", lambda e: self._set_hover(None))
 
     def set_palette(self, pal, family):
         self._pal = dict(pal or {})
@@ -320,8 +455,11 @@ class _QuestionList(ttk.Frame):
             self._title_font = self._sub_font = None
             self._row_h = max(int(52 * self._dpi), 40)
         try:
-            self._canvas.configure(bg=self._pal.get("card", "#FFFFFF"),
-                                   height=self._row_h * self._rows + 2)
+            # 题目列表用奶油 tint 作分区底色（同屏 tint 不超过 3 种）
+            self._canvas.configure(
+                bg=self._pal.get("tint_cream")
+                or self._pal.get("card", "#FFFFFF"),
+                height=self._row_h * self._rows + 2)
         except Exception:
             pass
         self.redraw()
@@ -350,39 +488,57 @@ class _QuestionList(ttk.Frame):
             w = max(120, c.winfo_width())
             pal = self._pal or {}
             card = pal.get("card", "#FFFFFF")
-            alt = pal.get("card_alt", "#F2F4F8")
-            border = pal.get("border", "#E6E8EF")
-            text = pal.get("text", "#1F2430")
-            muted = pal.get("muted", "#6B7280")
-            accent = pal.get("accent", "#4F6BED")
-            soft = pal.get("accent_soft") or "#EEF1FE"
+            border = pal.get("border", "#EDE5DA")
+            text = pal.get("text", "#3A322C")
+            muted = pal.get("muted", "#8A7B6D")
+            faint = pal.get("faint", "#B5A89B")
+            accent = pal.get("accent", "#C97B4E")
+            soft = pal.get("accent_soft") or "#FBEEE4"
+            tint = pal.get("tint_cream") or "#FFF6EC"
             if not self._items:
-                c.create_text(w / 2.0, 40, text="打开作业页后自动划题",
-                              fill=muted, font=self._sub_font)
-                c.configure(scrollregion=(0, 0, w, 80))
+                self._draw_empty(c, w, pal)
+                c.configure(scrollregion=(0, 0, w, 200))
                 return
             for i, (title, sub) in enumerate(self._items):
                 y = i * self._row_h
                 sel = (i == self._selected)
-                fill = soft if sel else alt
-                c.create_rectangle(4, y + 3, w - 10, y + self._row_h - 3,
-                                   fill=fill,
-                                   outline=(accent if sel else border),
-                                   width=1)
+                hov = (i == self._hover)
+                # 规范：白底 + 1px 暖调边框 + 圆角；hover 上浮 2px 且描边转主色；
+                # 选中 = 奶油 tint 底 + 主色 10% 叠加 + 主色细边 + 左侧 2px 竖条。
+                lift = -2 if (hov and not sel) else 0
                 if sel:
-                    c.create_rectangle(4, y + 3, 7, y + self._row_h - 3,
-                                       fill=accent, outline="")
+                    fill = soft
+                elif hov:
+                    fill = tint
+                else:
+                    fill = card
+                top = y + 3 + lift
+                bottom = y + self._row_h - 3 + lift
+                if hov or sel:
+                    # 暖味柔阴影：先在下方偏移 2px 画一层浅色，再叠本体
+                    _round_rect(c, 5, top + 2, w - 9, bottom + 2, 8,
+                                fill=pal.get("hover", "#F7F1E9"),
+                                outline=pal.get("hover", "#F7F1E9"))
+                _round_rect(c, 4, top, w - 10, bottom, 8,
+                            fill=fill,
+                            outline=(accent if (sel or hov) else border),
+                            width=1)
+                if sel:
+                    _round_rect(c, 6, top + 5, 8, bottom - 5, 1,
+                                fill=accent, outline=accent)
                 tx = 14
-                ty = y + max(4, int(5 * self._dpi))
+                ty = y + max(4, int(5 * self._dpi)) + lift
                 maxw = max(60, w - 28)
                 c.create_text(tx, ty, anchor="nw",
                               text=self._trim(title, self._title_font, maxw),
-                              font=self._title_font, fill=text)
+                              font=self._title_font,
+                              fill=(text if (sel or hov) else text))
                 line_h = (self._title_font.metrics("linespace")
                           if self._title_font else 18)
                 c.create_text(tx, ty + line_h + 1, anchor="nw",
                               text=self._trim(sub, self._sub_font, maxw),
-                              font=self._sub_font, fill=muted)
+                              font=self._sub_font,
+                              fill=(muted if not hov else pal.get("chip_fg", muted)))
             total = max(1, self._row_h * len(self._items))
             c.configure(scrollregion=(0, 0, w, total))
             if self._selected is not None:
@@ -390,6 +546,70 @@ class _QuestionList(ttk.Frame):
                     (self._selected * self._row_h) / float(total))))
         except Exception:
             pass
+
+    def _draw_empty(self, c, w, pal):
+        """空状态：单色线性插画（暖棕描边）+ 一句说明 + 主色可点文字。"""
+        line = pal.get("faint", "#B5A89B")
+        muted = pal.get("muted", "#8A7B6D")
+        accent = pal.get("accent", "#C97B4E")
+        cx = w / 2.0
+        top = 44
+        # 一张「纸 + 折角」的线性小图，全部 1px 描边，无填充
+        pw, ph = 54, 68
+        x0, y0 = cx - pw / 2.0, top
+        c.create_rectangle(x0, y0, x0 + pw, y0 + ph, outline=line, width=1)
+        c.create_line(x0 + pw - 14, y0, x0 + pw - 14, y0 + 14,
+                      x0 + pw, y0 + 14, fill=line, width=1)
+        for k in range(3):
+            yy = y0 + 24 + k * 11
+            c.create_line(x0 + 10, yy, x0 + pw - 12, yy, fill=line, width=1)
+        self._hover_rect = None
+        c.create_text(cx, y0 + ph + 30, text="还没有作业页",
+                      fill=muted, font=self._sub_font)
+        c.create_text(cx, y0 + ph + 54, text="打开作业页后自动划题",
+                      fill=line, font=self._sub_font)
+        # 可点的主色动作（不拦截原来任何事件：只加一个新区域）
+        btn = c.create_text(cx, y0 + ph + 96, text="打开作业页",
+                            fill=accent, font=self._title_font)
+        bx0, by0, bx1, by1 = c.bbox(btn)
+        pad = 10
+        ring = _round_rect(c, bx0 - pad, by0 - 4, bx1 + pad, by1 + 4, 8,
+                           outline=accent, width=1, fill=pal.get("card", "#FFFFFF"))
+        c.tag_raise(btn)
+        self._empty_hit = (bx0 - pad, by0 - 4, bx1 + pad, by1 + 4)
+        c.tag_bind(btn, "<Button-1>", self._on_empty_click)
+        c.tag_bind(ring, "<Button-1>", self._on_empty_click)
+        c.tag_bind(btn, "<Enter>", lambda e: c.itemconfigure(ring, fill=pal.get("accent_soft", "#FBEEE4")))
+        c.tag_bind(ring, "<Enter>", lambda e: c.itemconfigure(ring, fill=pal.get("accent_soft", "#FBEEE4")))
+        c.tag_bind(btn, "<Leave>", lambda e: c.itemconfigure(ring, fill=pal.get("card", "#FFFFFF")))
+        c.tag_bind(ring, "<Leave>", lambda e: c.itemconfigure(ring, fill=pal.get("card", "#FFFFFF")))
+
+    def _on_empty_click(self, _event=None):
+        if callable(self.on_empty_action):
+            try:
+                self.on_empty_action()
+            except Exception:
+                pass
+        return "break"
+
+    def _set_hover(self, idx):
+        if idx == self._hover:
+            return
+        self._hover = idx
+        self.redraw()
+
+    def _on_motion(self, event):
+        try:
+            y = self._canvas.canvasy(event.y)
+        except Exception:
+            y = event.y
+        idx = int(y // max(1, self._row_h))
+        idx = idx if 0 <= idx < len(self._items) else None
+        try:
+            self._canvas.configure(cursor="hand2" if idx is not None else "")
+        except Exception:
+            pass
+        self._set_hover(idx)
 
     @staticmethod
     def _trim(text, font, maxw):
@@ -570,8 +790,10 @@ class WorksheetWindow:
         self._ai_cancel = False         # 点「取消」时让工作线程尽快停
         self._token_answer = None       # 超上限的答复记忆：None/"double"/"skip"/("value", n)
         self._ai_progress = (0, 0)      # (已解完, 总数)
-        self._toast_win = None          # 进度气泡窗口
+        self._toast_win = None          # 提示条窗口（右上角）
         self._toast_after = None
+        self._bubble_win = None         # 鼠标旁小气泡（缩放百分比等）
+        self._bubble_after = None
         self._history_win = None        # 做题历史对话框
         self._toolbar_compact = None    # 顶栏是否处于紧凑模式
 
@@ -601,11 +823,13 @@ class WorksheetWindow:
         # ---- 输出路径（会话内记忆；窗口启动不写任何配置文件）----
         self._outname_custom = False
         self.out_format = "pdf"          # pdf / png（输出格式）
+        self._dirty = False              # 有未保存的答案改动（标题栏 • 标记）
 
-        root.title("ZTi 智能做题助手 v%s" % APP_VERSION)
+        self._sync_title()
         _set_window_icon(root)
         self._setup_window_geometry()
         self._build_ui()
+        self._bind_shortcuts()
         self._apply_widget_colors()
         self._update_page_controls()
         self._update_status()
@@ -813,7 +1037,7 @@ class WorksheetWindow:
             bar, "打开作业页", self._dlg_open_source,
             self._style("button", "TButton"), icon="open")
         self.btn_open_source.pack(side="left", padx=(0, 8))
-        self._tooltip(self.btn_open_source, "打开作业页（PDF / 图片）")
+        self._tooltip(self.btn_open_source, "打开作业页（PDF / 图片，Ctrl+O）")
 
         nav = ttk.Frame(bar, style=self._style("toolbar", "Toolbar.TFrame"))
         nav.pack(side="left", padx=(2, 6))
@@ -840,7 +1064,8 @@ class WorksheetWindow:
                                      self._style("button", "TButton"),
                                      icon="scan")
         self.btn_scan.pack(side="left", padx=(8, 0))
-        self._tooltip(self.btn_scan, "重新分析当前作业页的题目与答题区")
+        self._tooltip(self.btn_scan, "重新分析当前作业页的题目与答题区（Ctrl+D）",
+                      disabled_hint="请先打开作业页（PDF / 图片）")
         self.btn_library = self._button(
             bar, "字库", self._open_fontlab,
             self._style("ghost_button", "Ghost.TButton"),
@@ -871,9 +1096,24 @@ class WorksheetWindow:
             right, "AI 自动作答", self.ai_solve,
             self._style("button", "TButton"), icon="ai")
         self.btn_ai.pack(side="right")
-        self._tooltip(self.btn_ai, "AI 自动作答（需在「AI 设置」里配 Key）")
-        self._tooltip(self.btn_generate, "生成手写作答（Ctrl+Enter）")
+        self._tooltip(self.btn_generate, "生成手写作答（只写有答案的题）",
+                      disabled_hint="请先打开作业页并划出题目，再生成")
+        self._tooltip(self.btn_ai, "AI 自动作答（需在「AI 设置」里配 Key）",
+                      disabled_hint="请先打开作业页；AI 作答需要配好模型 Key")
         bar.bind("<Configure>", self._on_toolbar_configure, add="+")
+
+    def _bind_shortcuts(self):
+        """只补两条全局快捷键，让 tooltip 里写的东西真的有：
+        Ctrl+O 打开作业页 / Ctrl+D 自动划区。不动既有按键与手势。
+        """
+        for seq, fn in (("<Control-o>", lambda e: self._dlg_open_source()),
+                        ("<Control-O>", lambda e: self._dlg_open_source()),
+                        ("<Control-d>", lambda e: self.reanalyze()),
+                        ("<Control-D>", lambda e: self.reanalyze())):
+            try:
+                self.root.bind_all(seq, fn, add="+")
+            except Exception:
+                pass
 
     def _on_toolbar_configure(self, event):
         """窄窗口把次要按钮收成图标，保证 AI / 生成两个主按钮不被挤掉。"""
@@ -956,9 +1196,10 @@ class WorksheetWindow:
             "Esc　　　　　 取消正在拖的框\n"
             "滚轮　　　　　以光标为中心缩放\n"
             "双击　　　　　适合窗口\n"
-            "Ctrl+Enter　　生成手写作答\n"
-            "更多菜单　　　做题历史（回看成品 / 载入续做）\n"
-            "Ctrl+O　　　　打开作业页",
+            "Ctrl+O　　　　打开作业页\n"
+            "Ctrl+D　　　　自动划区（重新分析）\n"
+            "答案框右键　　换行 / 取消换行（Ctrl+Enter 也是换行）\n"
+            "更多菜单　　　做题历史（回看成品 / 载入续做）",
             parent=self.root)
 
     def _dlg_numbers(self):
@@ -1007,8 +1248,8 @@ class WorksheetWindow:
 
     # ------------------------------------------------------------ 浪花条
     def _build_wave(self, parent):
-        self._wave = tk.Canvas(parent, height=10, bd=0, highlightthickness=0,
-                               bg=self.pal.get("accent_soft", "#DBEFEE"))
+        self._wave = tk.Canvas(parent, height=8, bd=0, highlightthickness=0,
+                               bg=self.pal.get("card", "#FFFFFF"))
         self._wave.pack(side="top", fill="x")
         self._wave.bind("<Configure>", lambda e: self._draw_wave())
         try:
@@ -1027,25 +1268,20 @@ class WorksheetWindow:
         pal = self.pal
         try:
             c.delete("all")
-            c.configure(bg=pal.get("accent_soft", "#DBEFEE"), bd=0,
+            c.configure(bg=pal.get("card", "#FFFFFF"), bd=0,
                         highlightthickness=0)
-            top = pal.get("toolbar", "#FFFCF4")
-            pts = []
-            x = -8
-            while x <= w + 12:
-                pts += [x, 4.6 + 2.4 * math.sin(x / 82.0 * 2 * math.pi + 0.9)]
-                x += 7
-            c.create_polygon(pts + [w + 12, -2, -8, -2], fill=top, outline="")
-            c.create_line(pts, fill=pal.get("accent", "#0C7F8B"), width=1,
-                          smooth=True)
-            pts2 = []
-            x = -8
-            while x <= w + 12:
-                pts2 += [x, 7.6 + 1.4 * math.sin(x / 61.0 * 2 * math.pi + 2.6)]
-                x += 7
-            c.create_line(pts2, smooth=True, width=1,
-                          fill=_mix_hex(pal.get("accent_soft", "#DBEFEE"),
-                                        pal.get("accent", "#0C7F8B"), 0.45))
+            # 全界面唯一的一处渐变：顶栏下沿 2px 奶油橙细线（135° 的等效横向过渡）
+            drew = False
+            if _theme is not None and hasattr(_theme, "gradient_line"):
+                try:
+                    _theme.gradient_line(c, 0, 0, w, pal, height=2,
+                                         tags=("gradline",))
+                    drew = True
+                except Exception:
+                    drew = False
+            if not drew:
+                c.create_line(0, 1, w, 1, width=2,
+                              fill=pal.get("accent", "#C97B4E"))
         except Exception:
             pass
 
@@ -1102,14 +1338,8 @@ class WorksheetWindow:
 
     # ------------------------------------------------------------ 左右两栏
     def _make_beach(self, parent, height=132):
-        cls = getattr(_theme, "BeachStrip", None) if _theme is not None else None
-        if cls is None:
-            return None
-        try:
-            return cls(parent, palette=self.pal, dpi=self._dpi,
-                       height=height)
-        except Exception:
-            return None
+        """左侧底部原来有一条沙滩插画，属纯装饰，已按设计规范移除。"""
+        return None
 
     def _build_left(self, parent):
         self._beach = self._make_beach(parent)
@@ -1124,7 +1354,8 @@ class WorksheetWindow:
             style=self._style("card_muted", "Card.Muted.TLabel"))
         self.count_label.pack(anchor="e")
         self.qlist = _QuestionList(card, on_select=self._on_list_select,
-                                   rows=6, dpi_scale=self._dpi)
+                                   rows=6, dpi_scale=self._dpi,
+                                   on_empty_action=self._dlg_open_source)
         self.qlist.pack(fill="both", expand=True, pady=(4, 0))
         self.left_card = card
 
@@ -1216,6 +1447,16 @@ class WorksheetWindow:
                                padding=(7, 3))
         btn_fit.pack(side="left", padx=(4, 0))
         self._tooltip(btn_fit, "适合窗口")
+        # 低调 chip：把「实时预览 / 未保存」从工具栏长文案收成小标签
+        self.chip_live = ttk.Label(
+            bar, text="● 实时", style=self._style("quiet_chip", "Quiet.Chip.TLabel"))
+        self.chip_live.pack(side="right", padx=(6, 0))
+        self._tooltip(self.chip_live, "实时叠加：编辑即预览，不落盘")
+        self.chip_saved = ttk.Label(
+            bar, text="已保存", style=self._style("quiet_chip", "Quiet.Chip.TLabel"))
+        self.chip_saved.pack(side="right", padx=(6, 0))
+        self._tooltip(self.chip_saved,
+                      "有未保存的答案改动；点「生成手写作答」才会写文件")
         ttk.Label(bar, text="左键拖框 · 右键拖动 · 滚轮缩放",
                   style=self._style("card_muted", "Card.Muted.TLabel")
                   ).pack(side="right", padx=(8, 2))
@@ -1246,7 +1487,8 @@ class WorksheetWindow:
         text_row.pack(fill="both", expand=True, pady=(0, 6))
         self.text_editor = tk.Text(text_row, height=6, wrap="word",
                                    relief="flat", bd=0, highlightthickness=1,
-                                   undo=True)
+                                   undo=True, pady=10, padx=12,
+                                   spacing1=4, spacing3=8)
         self.text_editor.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(text_row, orient="vertical",
                            command=self.text_editor.yview)
@@ -1254,6 +1496,11 @@ class WorksheetWindow:
         self.text_editor.configure(yscrollcommand=sb.set)
         self.text_editor.bind("<<Modified>>", self._on_editor_modified)
         self.text_editor.bind("<FocusOut>", lambda e: self._commit_editor())
+        self._build_wrap_menu()
+        self.text_editor.bind("<Button-3>", self._on_editor_right_click)
+        self.text_editor.bind("<Alt-Button-1>", lambda e: self._insert_wrap(True))
+        self.text_editor.bind("<Control-Return>", lambda e: self._insert_wrap(True))
+        self.text_editor.bind("<Delete>", self._on_editor_delete_key)
 
         style_row = ttk.Frame(tab_write,
                               style=self._style("card", "Card.TFrame"))
@@ -1289,15 +1536,10 @@ class WorksheetWindow:
         ink_chips.pack(side="left", fill="x", expand=True, padx=(3, 0))
         self._ink_chips = {}
         for label, rgb in INK_PRESETS:
-            b = tk.Button(ink_chips, text=label, bd=0, relief="flat",
-                          cursor="hand2", padx=2, pady=3,
-                          font=(self.font_family, 9), bg=_hex(rgb),
-                          fg=_contrast_fg(rgb), activebackground=_hex(rgb),
-                          activeforeground=_contrast_fg(rgb),
-                          highlightthickness=1,
-                          highlightbackground=self.pal.get("border", "#E7D9C2"),
-                          command=lambda v=rgb: self._on_ink_change(v))
-            b.pack(side="left", padx=(0, 2))
+            # 规范：笔色改为低饱和小圆点 + 选中环，不用高饱和实心色块按钮
+            b = _InkDot(ink_chips, rgb, label, self.font_family, self.pal,
+                        self._on_ink_change)
+            b.pack(side="left", padx=(0, 4))
             self._ink_chips[tuple(rgb)] = b
 
         # ---------------------------------------------------------- 设置
@@ -1490,8 +1732,12 @@ class WorksheetWindow:
         self._update_out_stats()
         self._draw_paper_preview()
 
-    def _tooltip(self, widget, text, delay=380):
-        """鼠标悬停 0.38 秒在按钮下方弹一条小提示（图标按钮靠它说明）。"""
+    def _tooltip(self, widget, text, delay=380, disabled_hint=None):
+        """鼠标悬停 0.38 秒在按钮下方弹一条小提示（图标按钮靠它说明）。
+
+        `disabled_hint`：控件置灰时改说「为什么不能用 + 怎么解开」，
+        而不是只让按钮变灰（对应需求的"禁用态解释"）。
+        """
         state = {"after": None, "tip": None}
 
         def hide(_event=None):
@@ -1508,10 +1754,21 @@ class WorksheetWindow:
                     pass
                 state["tip"] = None
 
+        def _current_text():
+            if disabled_hint:
+                try:
+                    if str(widget.cget("state")) == "disabled":
+                        return disabled_hint, self.pal.get(
+                            "warn", "#C9A227")
+                except Exception:
+                    pass
+            return text, self.pal.get("text", "#322C24")
+
         def show():
             state["after"] = None
             if state["tip"] is not None:
                 return
+            body, bg = _current_text()
             try:
                 x = widget.winfo_rootx() + widget.winfo_width() // 2
                 y = widget.winfo_rooty() + widget.winfo_height() + 6
@@ -1521,14 +1778,27 @@ class WorksheetWindow:
                 tip = tk.Toplevel(widget)
                 tip.wm_overrideredirect(True)
                 tip.attributes("-topmost", True)
-                tk.Label(tip, text=text,
-                         bg=self.pal.get("text", "#322C24"),
-                         fg=self.pal.get("card", "#FFFCF4"),
-                         font=(self.font_family, 9),
-                         padx=8, pady=3).pack()
+                fnt = (self.font_family, 9)
+                try:
+                    import tkinter.font as tkfont
+                    f = tkfont.Font(font=fnt)
+                    tw_px = f.measure(body)
+                    th_px = f.metrics("linespace")
+                except Exception:
+                    tw_px, th_px = len(body) * 12, 15
+                padx, pady, r = 9, 4, 6
+                w, h = tw_px + padx * 2, th_px + pady * 2
+                cv = tk.Canvas(tip, width=w, height=h, bd=0,
+                               highlightthickness=0,
+                               bg=self.pal.get("bg", "#FBF9F6"))
+                cv.pack()
+                _round_rect(cv, 0.5, 0.5, w - 0.5, h - 0.5, r,
+                            fill=bg, outline="")
+                cv.create_text(w / 2.0, h / 2.0, text=body,
+                               fill=self.pal.get("card", "#FFFFFF"),
+                               font=fnt)
                 tip.update_idletasks()
-                tw = tip.winfo_reqwidth()
-                tip.geometry("+%d+%d" % (max(0, x - tw // 2), y))
+                tip.geometry("+%d+%d" % (max(0, x - w // 2), y))
                 state["tip"] = tip
             except Exception:
                 state["tip"] = None
@@ -1758,15 +2028,41 @@ class WorksheetWindow:
         except Exception:
             pass
         try:
+            # 答案编辑区用藕粉 tint 分区（同屏第 2 种 tint，按需求「答案编辑」用色）
             self.text_editor.configure(
-                bg=tk_tokens.get("text_bg") or pal.get("card", "#FFFFFF"),
-                fg=pal.get("paper_ink") or pal.get("text", "#1F2430"),
-                insertbackground=pal.get("text", "#1F2430"),
+                bg=pal.get("tint_rose") or pal.get("card", "#FFFFFF"),
+                fg=pal.get("paper_ink") or pal.get("text", "#3A322C"),
+                insertbackground=pal.get("text", "#3A322C"),
                 selectbackground=tk_tokens.get("select_bg") or pal.get("selection"),
                 selectforeground=tk_tokens.get("select_fg") or pal.get("on_accent"),
                 relief="flat", bd=0, highlightthickness=1,
-                highlightbackground=pal.get("border", "#E6E8EF"),
-                highlightcolor=pal.get("accent", "#4F6BED"))
+                highlightbackground=pal.get("border", "#EDE5DA"),
+                highlightcolor=pal.get("accent", "#C97B4E"))
+            # 焦点光圈：1px 中性边 → 2px 主色（Tk Text 没有 ring，用加粗边框等效）
+            if not getattr(self, "_editor_focus_bound", False):
+                self._editor_focus_bound = True
+
+                def _ed_focus_in(_e=None):
+                    try:
+                        self.text_editor.configure(
+                            highlightthickness=2,
+                            highlightbackground=self.pal.get("accent",
+                                                              "#C97B4E"),
+                            highlightcolor=self.pal.get("accent", "#C97B4E"))
+                    except Exception:
+                        pass
+
+                def _ed_focus_out(_e=None):
+                    try:
+                        self.text_editor.configure(
+                            highlightthickness=1,
+                            highlightbackground=self.pal.get("border",
+                                                              "#EDE5DA"))
+                    except Exception:
+                        pass
+
+                self.text_editor.bind("<FocusIn>", _ed_focus_in, add="+")
+                self.text_editor.bind("<FocusOut>", _ed_focus_out, add="+")
         except Exception:
             pass
         try:
@@ -1875,20 +2171,83 @@ class WorksheetWindow:
         except Exception:
             pass
 
-    def _set_busy(self, busy, text=""):
+    def _set_busy(self, busy, text="", busy_btn=None):
+        """忙态：按钮转加载态（文案变「生成中…」+ 禁用防重复点击），结束恢复。"""
         self._busy = bool(busy)
+        labels = {"btn_generate": "生成中…", "btn_ai": "作答中…"}
         for attr in ("btn_generate", "btn_ai"):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
             try:
-                getattr(self, attr).configure(
-                    state=("disabled" if busy else "normal"))
+                if busy and (busy_btn is None or attr == busy_btn):
+                    if not hasattr(self, "_busy_label_saved"):
+                        self._busy_label_saved = {}
+                    self._busy_label_saved.setdefault(attr, w.cget("text"))
+                    w.configure(state="disabled", text=labels.get(attr, "处理中…"))
+                elif not busy:
+                    saved = getattr(self, "_busy_label_saved", {})
+                    w.configure(state="normal",
+                                text=saved.get(attr, w.cget("text")))
+                else:
+                    w.configure(state="disabled")
             except Exception:
                 pass
+        if not busy:
+            try:
+                self._busy_label_saved = {}
+            except Exception:
+                pass
+            self._spin_stop()
+        elif busy_btn is not None:
+            self._spin_start(busy_btn, labels.get(busy_btn, "处理中").rstrip("…"))
         if text:
             try:
                 self.status_label.configure(text=text)
                 self.root.update_idletasks()
             except Exception:
                 pass
+
+    # 忙态转圈：ttk 没有 CSS 动画，这里给按钮文案换 braille 帧当旋转指示
+    _SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def _spin_start(self, attr, base=None):
+        self._spin_stop()
+        self._spin_attr = attr
+        self._spin_base = base
+        self._spin_i = 0
+        self._spin_tick()
+
+    def _spin_stop(self):
+        after = getattr(self, "_spin_after", None)
+        if after:
+            try:
+                self.root.after_cancel(after)
+            except Exception:
+                pass
+        self._spin_after = None
+        self._spin_attr = None
+
+    def _spin_tick(self):
+        attr = getattr(self, "_spin_attr", None)
+        w = getattr(self, attr, None) if attr else None
+        if w is None or not self._busy:
+            self._spin_after = None
+            return
+        frames = self._SPIN_FRAMES
+        base = getattr(self, "_spin_base", None) or "处理中"
+        # 只改末尾一个字符，宽度变化最小（ttk 没有 CSS 动画，用 braille 帧当旋转指示）
+        text = base.rstrip("…").rstrip()
+        i = getattr(self, "_spin_i", 0)
+        try:
+            w.configure(text="%s %s" % (text, frames[i % len(frames)]))
+        except Exception:
+            pass
+        self._spin_i = i + 1
+        try:
+            self._spin_after = self.root.after(120, self._spin_tick)
+        except Exception:
+            self._spin_after = None
 
     # ------------------------------------------------------------ 打开 / 分析
     def _warn(self, msg, title="提示"):
@@ -2151,6 +2510,139 @@ class WorksheetWindow:
         self._schedule_live_preview(True, 60)
         return True
 
+    # ---- 手动换行：右键菜单里由用户决定在哪断行 ---------------------------
+    # 自动换行（hwrender 的 DP）保持不变；这里只是在答案文本里插入断行标记，
+    # 渲染时 HARD/SOFT_BREAK 会被 wrap 当成强制断点，其余照旧走自动逻辑。
+    def _build_wrap_menu(self):
+        m = tk.Menu(self.text_editor, tearoff=0, font=(self.font_family, 9))
+        m.add_command(label="在此处换行\tCtrl+Enter",
+                      command=lambda: self._insert_wrap(True))
+        m.add_command(label="取消此处换行\tDelete",
+                      command=self._remove_wrap_here)
+        self._wrap_menu = m
+
+    def _on_editor_right_click(self, event):
+        try:
+            self.text_editor.mark_set("insert", "@%d,%d" % (event.x, event.y))
+        except Exception:
+            pass
+        try:
+            self._wrap_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self._wrap_menu.grab_release()
+            except Exception:
+                pass
+        return "break"
+
+    def _insert_wrap(self, hard=True):
+        try:
+            mark = _WRAP_HARD_GLYPH if hard else _WRAP_SOFT_GLYPH
+            ins = self.text_editor.index("insert")
+            # 已经是换行就替换类型，不叠加
+            ch = self.text_editor.get(ins, "%s+1c" % ins)
+            if ch in (_WRAP_SOFT_GLYPH, _WRAP_HARD_GLYPH):
+                self.text_editor.delete(ins, "%s+1c" % ins)
+            self.text_editor.insert(ins, mark)
+            self.text_editor.mark_set("insert", "%s+1c" % ins)
+            self.text_editor.see(ins)
+            self._retag_wraps()
+            self._commit_editor()
+            self._run_live_preview_now()
+            self._toast("已在此处换行 · 预览已更新", kind="success", ms=1800)
+            self.log("已在光标处插入手动换行（硬换行，渲染时必定另起一行）")
+        except Exception:
+            pass
+        return "break"
+
+    def _retag_wraps(self):
+        """把编辑器里的 ⏎/↵ 标成主色，让手动断点一眼可见。"""
+        try:
+            pal = self.pal
+            te = self.text_editor
+            te.tag_remove("wrapmark", "1.0", "end")
+            te.tag_configure("wrapmark", foreground=pal.get("accent"),
+                             background=pal.get("accent_soft"))
+            for glyph in (_WRAP_HARD_GLYPH, _WRAP_SOFT_GLYPH):
+                start = "1.0"
+                while True:
+                    idx = te.search(glyph, start, stopindex="end")
+                    if not idx:
+                        break
+                    te.tag_add("wrapmark", idx, "%s+1c" % idx)
+                    start = "%s+1c" % idx
+        except Exception:
+            pass
+
+    def _run_live_preview_now(self):
+        """跳过防抖立刻重排一次预览（手动换行必须当场看得见）。"""
+        try:
+            if not self.live_preview_on or not self.spec:
+                return
+            self._live_cache = {}
+            self._live_sig = self._answer_signature()
+            if self._live_after is not None:
+                try:
+                    self.root.after_cancel(self._live_after)
+                except Exception:
+                    pass
+                self._live_after = None
+            if self._live_busy or self._busy:
+                self._live_pending = True
+                return
+            self._start_live_render()
+        except Exception:
+            pass
+
+    def _on_editor_delete_key(self, event=None):
+        """Delete 键：光标右边（或左边）是换行标记就顺手取消，否则按普通删除。"""
+        try:
+            ins = self.text_editor.index("insert")
+            nxt = self.text_editor.get(ins, "%s+1c" % ins)
+            if nxt in (_WRAP_HARD_GLYPH, _WRAP_SOFT_GLYPH,
+                       _WRAP_HARD, _WRAP_SOFT):
+                self._remove_wrap_here()
+                return "break"
+            if not nxt and self.text_editor.index(ins) != "end-1c":
+                self._remove_wrap_here()
+                return "break"
+        except Exception:
+            pass
+        return None
+
+    def _remove_wrap_here(self):
+        try:
+            removed = False
+            ins = self.text_editor.index("insert")
+            for idx in (ins, self.text_editor.index("%s-1c" % ins)):
+                if self.text_editor.get(idx, "%s+1c" % idx) in (
+                        _WRAP_SOFT_GLYPH, _WRAP_HARD_GLYPH,
+                        _WRAP_SOFT, _WRAP_HARD):
+                    self.text_editor.delete(idx, "%s+1c" % idx)
+                    removed = True
+            self._retag_wraps()
+            self._commit_editor()
+            if removed:
+                self._run_live_preview_now()
+                self._toast("已取消换行 · 预览已更新", kind="info", ms=1600)
+        except Exception:
+            pass
+
+    def _clear_wraps(self):
+        try:
+            txt = self.text_editor.get("1.0", "end")
+            for mark in (_WRAP_SOFT, _WRAP_HARD,
+                         _WRAP_SOFT_GLYPH, _WRAP_HARD_GLYPH):
+                if mark in txt:
+                    txt = txt.replace(mark, "")
+            self.text_editor.delete("1.0", "end")
+            self.text_editor.insert("1.0", txt)
+            self._commit_editor()
+            self._schedule_live_preview(True, 60)
+            self.log("已清除本题手动换行，回到自动换行")
+        except Exception:
+            pass
+
     def _sync_editor_from_current(self):
         q = self._selected_question()
         self._syncing_editor = True
@@ -2171,7 +2663,8 @@ class WorksheetWindow:
                     q.get("number") or qid, int(q.get("page", 0)) + 1,
                     where))
             self.text_editor.delete("1.0", "end")
-            self.text_editor.insert("1.0", self.answers.get(qid) or "")
+            self.text_editor.insert("1.0", wraps_to_display(self.answers.get(qid) or ""))
+            self._retag_wraps()
             self.text_editor.edit_modified(False)
             size = self.sizes.get(qid, DEFAULT_SIZE_PT)
             self.var_size.set("%.1f" % float(size))
@@ -2209,7 +2702,8 @@ class WorksheetWindow:
         if q is None:
             return
         try:
-            text = self.text_editor.get("1.0", "end").rstrip("\n")
+            text = wraps_from_display(
+            self.text_editor.get("1.0", "end").rstrip("\n"))
         except Exception:
             return
         qid = str(q.get("id"))
@@ -2217,6 +2711,34 @@ class WorksheetWindow:
             self.answers[qid] = text
         else:
             self.answers.pop(qid, None)
+        self._mark_dirty(True)
+
+    # ------------------------------------------------------------ 未保存态
+    def _mark_dirty(self, flag=True):
+        """只在状态真变化时才动标题，避免每次按键都刷窗口标题。"""
+        flag = bool(flag)
+        if getattr(self, "_dirty", False) == flag:
+            return
+        self._dirty = flag
+        self._sync_title()
+
+    def _sync_title(self):
+        try:
+            dirty = bool(getattr(self, "_dirty", False))
+            self.root.title("ZTi 智能做题助手 v%s%s"
+                            % (APP_VERSION, " •" if dirty else ""))
+            chip = getattr(self, "chip_saved", None)
+            if chip is not None and chip.winfo_exists():
+                if dirty:
+                    chip.configure(text="● 未保存",
+                                   style=self._style("warn_chip",
+                                                     "Warn.Chip.TLabel"))
+                else:
+                    chip.configure(text="已保存",
+                                   style=self._style("quiet_chip",
+                                                     "Quiet.Chip.TLabel"))
+        except Exception:
+            pass
 
     def _on_size_align_change(self):
         q = self._selected_question()
@@ -2283,16 +2805,10 @@ class WorksheetWindow:
                 "material": self.paper_kind}
 
     def _update_style_chips(self):
-        labels = {tuple(rgb): lab for lab, rgb in INK_PRESETS}
-        for rgb, btn in getattr(self, "_ink_chips", {}).items():
+        for rgb, dot in getattr(self, "_ink_chips", {}).items():
             sel = tuple(rgb) == tuple(self.ink_rgb)
             try:
-                btn.configure(
-                    text=("✓" + labels.get(tuple(rgb), "")) if sel
-                    else labels.get(tuple(rgb), ""),
-                    highlightthickness=2 if sel else 1,
-                    highlightbackground=(self.pal.get("accent")
-                                         if sel else self.pal.get("border")))
+                dot.set_selected(sel)
             except Exception:
                 pass
         for key, btn in getattr(self, "_paper_chips", {}).items():
@@ -2728,6 +3244,7 @@ class WorksheetWindow:
                 self.pan_y = (my - py * z1) - (ch - img.height * z1) / 2.0
         self.zoom = new
         self._sync_zoom_label()
+        self._bubble("%d%%" % round(new * 100), mx, my)
         self._redraw_canvas()
 
     def _zoom_step(self, factor):
@@ -2894,6 +3411,15 @@ class WorksheetWindow:
         self._sel_cur = pt
         self._draw_selection()
 
+    def _rows_for_height(self, height_pt, size_pt=None):
+        """按答案字号折算框内约能写几行（与 hwrender 行距同一套比例）。"""
+        try:
+            size = float(size_pt or DEFAULT_SIZE_PT)
+        except Exception:
+            size = float(DEFAULT_SIZE_PT)
+        line = max(8.0, size * 2.05)   # 行距约为字号的 2.05 倍
+        return max(1, int(round(float(height_pt) / line)))
+
     def _finish_box_select(self, event=None):
         rect = self._selection_rect()
         kind = getattr(self, "_sel_kind", "answer")
@@ -2912,6 +3438,10 @@ class WorksheetWindow:
             self.add_manual_question(rect)
         else:
             self._set_answer_rect(rect, source="鼠标框选")
+            self._toast("已框选第 %d 页 · 答题区 约 %d 行"
+                        % (int(self.page) + 1,
+                           self._rows_for_height(rect[3] - rect[1])),
+                        kind="success")
 
     def _selection_rect(self):
         if self._sel_start is None or self._sel_cur is None:
@@ -2971,8 +3501,10 @@ class WorksheetWindow:
         except Exception:
             self._sel_item = c.create_rectangle(
                 sx0, sy0, sx1, sy1, outline=accent, width=2, dash=(5, 3))
-        label = "%.0f × %.0f pt" % (x1 - x0, y1 - y0)
-        tx = min(max(8.0, sx0 + 2), max(8.0, cw - 120))
+        label = "第 %d 页 · 约 %d 行 · %.0f × %.0f pt" % (
+            int(self.page) + 1, self._rows_for_height(y1 - y0),
+            x1 - x0, y1 - y0)
+        tx = min(max(8.0, sx0 + 2), max(8.0, cw - 190))
         ty = sy0 - 16 if sy0 > 22 else sy1 + 4
         self._sel_label = c.create_text(
             tx, ty, anchor="nw", text=label, fill=accent,
@@ -3448,16 +3980,8 @@ class WorksheetWindow:
             self._sea_after = None
 
     def _draw_sea_bg(self):
-        fn = getattr(_theme, "paint_sea", None) if _theme is not None else None
-        if fn is None:
-            return
-        try:
-            cw = self.canvas.winfo_width()
-            ch = self.canvas.winfo_height()
-            fn(self.canvas, cw, ch, self.pal, self._sea_phase,
-               getattr(self, "_dpi", 1.0), tag="seabg")
-        except Exception:
-            pass
+        """原来给预览画布铺一层动态海水，属装饰；改成纯中性底，见主题 bg/canvas。"""
+        return
 
     def _redraw_canvas(self):
         if not hasattr(self, "canvas"):
@@ -4045,9 +4569,23 @@ class WorksheetWindow:
             pass
 
     # ------------------------------------------------------------ 进度气泡
-    def _toast(self, text, ms=1900):
-        """屏幕右下角的小气泡：解完一题闪一下，不挡住干活。"""
+    # ------------------------------------------------------------ 提示层
+    def _toast_color(self, kind):
+        pal = self.pal or {}
+        return {
+            "success": pal.get("success", "#6E9E78"),
+            "warn": pal.get("warn", "#C9A227"),
+            "danger": pal.get("danger", "#D9675C"),
+            "info": pal.get("accent", "#C97B4E"),
+        }.get(kind or "info", pal.get("accent", "#C97B4E"))
+
+    def _toast(self, text, ms=2600, kind="info"):
+        """右上角轻提示：主色/语义色左边条 + 可手动关闭 + 淡出，不挡内容。
+
+        相同文案不重复叠、不刷屏（只是把倒计时重置）。
+        """
         try:
+            pal = self.pal or {}
             if self._toast_after:
                 try:
                     self.root.after_cancel(self._toast_after)
@@ -4062,24 +4600,51 @@ class WorksheetWindow:
                     win.attributes("-topmost", True)
                 except Exception:
                     pass
-                pal = self.pal or {}
-                frame = tk.Frame(win, bg=(pal.get("card") or "#FFFFFF"),
+                frame = tk.Frame(win, bg=pal.get("toast_bg", "#FFFFFF"),
                                  highlightthickness=1,
-                                 highlightbackground=(pal.get("line")
-                                                      or "#D8DEE6"))
+                                 highlightbackground=pal.get("toast_border",
+                                                             "#EFE4D6"))
                 frame.pack(fill="both", expand=True)
-                lbl = tk.Label(frame, text="", bg=(pal.get("card") or "#FFFFFF"),
-                               fg=(pal.get("ink") or "#233043"),
-                               font=(self.font_family, 10), padx=14, pady=8)
-                lbl.pack()
+                stripe = tk.Frame(frame, width=3,
+                                  bg=pal.get("accent", "#C97B4E"))
+                stripe.pack(side="left", fill="y")
+                lbl = tk.Label(frame, text="",
+                               bg=pal.get("toast_bg", "#FFFFFF"),
+                               fg=pal.get("text", "#3A322C"),
+                               font=(self.font_family, 10),
+                               justify="left", anchor="w",
+                               padx=12, pady=9, wraplength=360)
+                lbl.pack(side="left", fill="both", expand=True)
+                close = tk.Label(frame, text="✕",
+                                 bg=pal.get("toast_bg", "#FFFFFF"),
+                                 fg=pal.get("faint", "#B5A89B"),
+                                 font=(self.font_family, 9),
+                                 padx=8, pady=9, cursor="hand2")
+                close.pack(side="right", fill="y")
+                close.bind("<Button-1>", lambda e: self._toast_hide())
                 self._toast_win = win
                 self._toast_label = lbl
+                self._toast_stripe = stripe
+                self._toast_frame = frame
+                self._toast_close = close
+            color = self._toast_color(kind)
+            try:
+                self._toast_stripe.configure(bg=color)
+                self._toast_close.configure(
+                    fg=pal.get("faint", "#B5A89B"))
+            except Exception:
+                pass
             self._toast_label.configure(text=text)
             win.update_idletasks()
             w, h = win.winfo_width(), win.winfo_height()
-            rw = self.root.winfo_rootx() + self.root.winfo_width()
-            rh = self.root.winfo_rooty() + self.root.winfo_height()
-            win.geometry("+%d+%d" % (max(0, rw - w - 28), max(0, rh - h - 56)))
+            # 固定右上角：不进工具栏、不压 PDF 内容区顶部（留 12px 边距）
+            rx = self.root.winfo_rootx() + self.root.winfo_width()
+            ry = self.root.winfo_rooty() + 64
+            win.geometry("+%d+%d" % (max(0, rx - w - 22), max(0, ry)))
+            try:
+                win.attributes("-alpha", 1.0)
+            except Exception:
+                pass
             win.deiconify()
             win.lift()
             self._toast_after = self.root.after(ms, self._toast_hide)
@@ -4088,11 +4653,94 @@ class WorksheetWindow:
 
     def _toast_hide(self):
         self._toast_after = None
+        win = self._toast_win
+        if win is None:
+            return
         try:
-            if self._toast_win is not None and self._toast_win.winfo_exists():
-                self._toast_win.withdraw()
+            if not win.winfo_exists():
+                return
+        except Exception:
+            return
+        # 淡出（系统关掉动画时立即隐藏）
+        try:
+            ms = _theme.motion_ms("fast", self.root) if _theme is not None else 120
+        except Exception:
+            ms = 120
+        if ms <= 0:
+            try:
+                win.withdraw()
+            except Exception:
+                pass
+            return
+        steps = 6
+
+        def step(i=1):
+            try:
+                win.attributes("-alpha", max(0.0, 1.0 - i / float(steps)))
+            except Exception:
+                pass
+            if i >= steps:
+                try:
+                    win.withdraw()
+                    win.attributes("-alpha", 1.0)
+                except Exception:
+                    pass
+                return
+            try:
+                self.root.after(max(12, int(ms / steps)), lambda: step(i + 1))
+            except Exception:
+                pass
+
+        step()
+
+    def _bubble(self, text, x=None, y=None, ms=900):
+        """鼠标旁的短暂小气泡（缩放百分比这类即时反馈），不拦截任何事件。"""
+        try:
+            pal = self.pal or {}
+            win = getattr(self, "_bubble_win", None)
+            if win is None or not win.winfo_exists():
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                try:
+                    win.attributes("-topmost", True)
+                except Exception:
+                    pass
+                lbl = tk.Label(win, text="", bg=pal.get("text", "#3A322C"),
+                               fg=pal.get("card", "#FFFFFF"),
+                               font=(self.font_family, 9), padx=8, pady=3)
+                lbl.pack()
+                self._bubble_win = win
+                self._bubble_label = lbl
+            self._bubble_label.configure(text=text)
+            win.update_idletasks()
+            bw, bh = win.winfo_width(), win.winfo_height()
+            if x is None or y is None:
+                x = self.canvas.winfo_rootx() + self.canvas.winfo_width() // 2
+                y = self.canvas.winfo_rooty() + 40
+            else:
+                x = self.canvas.winfo_rootx() + x
+                y = self.canvas.winfo_rooty() + y
+            win.geometry("+%d+%d" % (int(max(0, x + 14)),
+                                     int(max(0, y - bh - 10))))
+            win.deiconify()
+            win.lift()
+            if getattr(self, "_bubble_after", None):
+                try:
+                    self.root.after_cancel(self._bubble_after)
+                except Exception:
+                    pass
+            self._bubble_after = self.root.after(ms, self._bubble_hide)
         except Exception:
             pass
+
+    def _bubble_hide(self):
+        self._bubble_after = None
+        try:
+            if getattr(self, "_bubble_win", None) is not None:
+                self._bubble_win.withdraw()
+        except Exception:
+            pass
+
 
     def _ask_more_tokens(self, number, page, limit):
         """单题撞 tokens 上限：问一次，之后本轮作业都按这个答复走。
@@ -4532,6 +5180,11 @@ class WorksheetWindow:
         for w in warnings[:20]:
             self.log("[warning] " + str(w))
         self._record_history(answers, coverage)
+        self._mark_dirty(False)
+        self._toast("已生成%s：%d/%d 题有答案"
+                    % ("图片" if png_mode else "手写作答",
+                       coverage.get("answered", 0),
+                       coverage.get("questions", 0)), kind="success")
         preview_page = self._first_answered_page(answers)
         self.page = preview_page
         self._generated_page = 0
