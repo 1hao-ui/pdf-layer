@@ -190,8 +190,10 @@ def main():
         # ---- 图标 / 沙滩条 ----
         import icons
         check("图标模块可用", icons.image("scan", 18) is not None)
-        check("沙滩条已挂上", app._beach is not None
-              and managed(app._beach))
+        # 2026-12-06 起按设计规范移除了左栏底部的沙滩插画（纯装饰），
+        # 所以断言「不再挂载」，而不是「挂上了」。
+        check("沙滩插画已按规范移除",
+              app._beach is None or not managed(app._beach))
         check("顶栏下有一道浪",
               getattr(app, "_wave", None) is not None
               and managed(app._wave))
@@ -309,9 +311,13 @@ def main():
               (app.paper_size, app.paper_landscape))
         app._on_paper_material("kraft")
         check("纸张材质=牛皮", app.paper_kind == "kraft", app.paper_kind)
+        # 笔色改成画布小圆点（选中画强调色环，没有文字），纸张仍是带 ✓ 的按钮
+        ink_sel = {rgb: dot._sel for rgb, dot in app._ink_chips.items()}
         check("选中色块打勾",
-              "✓" in app._ink_chips[(170, 42, 46)].cget("text")
-              and "✓" in app._paper_chips["kraft"].cget("text"))
+              ink_sel.get((170, 42, 46)) is True
+              and sum(1 for v in ink_sel.values() if v) == 1
+              and "✓" in app._paper_chips["kraft"].cget("text"),
+              (ink_sel, app._paper_chips["kraft"].cget("text")))
         sig = app._answer_signature({"1": "测试"})
         check("预览签名含笔色/纸张",
               "170" in sig and "kraft" in sig and "B5" in sig)
@@ -327,6 +333,7 @@ def main():
         app._update_status()
         check("状态栏有文案", bool(app.status_label.cget("text")))
     except Exception:
+        traceback.print_exc()
         check("主流程未抛异常", False, traceback.format_exc().splitlines()[-1])
     finally:
         try:

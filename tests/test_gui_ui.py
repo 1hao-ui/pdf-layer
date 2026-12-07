@@ -58,26 +58,32 @@ class Ev(object):
 
 # ---------------------------------------------------------------- 主题
 def test_theme_palette_beach():
+    """暖调奶油（2026-12-06 起）：暖白底 + 赤陶橙主色。
+
+    函数名沿用历史名（beach），实际断言的是当前「暖调奶油」色板。
+    """
     light = theme.apply_theme(None)["PALETTE"]
     dark = theme.apply_theme(None, dark=True)["PALETTE"]
-    assert light["bg"] == "#F6EDDD", light["bg"]
-    assert light["canvas"] == "#D5E7E6", light["canvas"]
-    assert light["accent"] == "#0C7F8B", light["accent"]
-    assert light["danger"] == "#DE6A55", light["danger"]
-    # 深色是「夜海」：暖黑沙 + 深海青 + 月光青，不是冷蓝灰
-    assert dark["bg"] == "#1D1712", dark["bg"]
-    assert dark["canvas"] == "#0B2A30", dark["canvas"]
-    assert dark["accent"] == "#5CC9C4", dark["accent"]
-    # 纸面永远暖白、墨色永远深（深色模式不反转）
-    assert light["paper"] == "#FFFDF8" and light["paper_ink"] == "#27231C"
-    assert dark["paper"] == "#FFF8EA" and dark["paper_ink"] == "#241F17"
+    assert light["bg"] == "#FBF9F6", light["bg"]
+    assert light["canvas"] == "#F6F1EA", light["canvas"]
+    assert light["accent"] == "#C97B4E", light["accent"]
+    assert light["danger"] == "#D9675C", light["danger"]
+    # 深色是暖调深咖，不是冷蓝灰
+    assert dark["bg"] == "#1B1815", dark["bg"]
+    assert dark["canvas"] == "#17140F", dark["canvas"]
+    assert dark["accent"] == "#D98A5C", dark["accent"]
+    # 两套色板的键集合必须一致（换肤时不漏 token）
+    assert set(light) == set(dark), set(light) ^ set(dark)
+    # 纸面永远白、墨色永远深（深色模式不反转）
+    assert light["paper"] == "#FFFFFF" and light["paper_ink"] == "#3A322C"
+    assert dark["paper"] == "#FFFFFF" and dark["paper_ink"] == "#3A322C"
 
 
 def test_styles_registered():
     a = app()
     st = gui._ttk.Style(a.root)
-    assert st.lookup("Card.TFrame", "background").lower() == "#fffcf4"
-    assert st.lookup("Accent.TButton", "background").lower() == "#0c7f8b"
+    assert st.lookup("Card.TFrame", "background").lower() == "#ffffff"
+    assert st.lookup("Accent.TButton", "background").lower() == "#c97b4e"
     assert st.lookup("Section.TButton", "background")
     assert st.lookup("Chip.TLabel", "background")
     assert st.lookup("Brand.TLabel", "background")
@@ -105,7 +111,9 @@ def test_pages_switch_and_nav():
         a.show_page(key)
         assert a.page_key == key
         assert managed(a._panels[key]), key
-        assert a._nav_buttons[key].cget("bg").lower() == "#dbefee"
+        # 选中态取当前色板的 accent_soft（不写死色值，换肤后自动跟随）
+        assert (a._nav_buttons[key].cget("bg").lower()
+                == a.pal["accent_soft"].lower()), key
     assert sum(1 for f in a._panels.values() if managed(f)) == 1
 
 
@@ -201,12 +209,12 @@ def test_dark_mode_switch():
     a = app()
     a.set_dark(True)
     a.root.update()
-    assert a.dark is True and a.pal["bg"] == "#1D1712", a.pal["bg"]
-    assert a.canvas.cget("bg").lower() == "#0b2a30"
+    assert a.dark is True and a.pal["bg"] == "#1B1815", a.pal["bg"]
+    assert a.canvas.cget("bg").lower() == "#17140f"
     a.set_dark(False)
     a.root.update()
-    assert a.dark is False and a.pal["bg"] == "#F6EDDD"
-    assert a.canvas.cget("bg").lower() == "#d5e7e6"
+    assert a.dark is False and a.pal["bg"] == "#FBF9F6"
+    assert a.canvas.cget("bg").lower() == "#f6f1ea"
 
 
 def test_page_persisted():
