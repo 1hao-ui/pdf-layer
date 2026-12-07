@@ -34,42 +34,11 @@ ICON_PATH = _bc.ICON_PATH
 # 打进包，任何人拷走文件夹就能拿去 Word/Photoshop 用。
 # 现在构建时封存成一个加密块，运行时由 zti_lic.fonts 在**授权校验通过之后**
 # 解密还原到原位置——渲染链路一行不用改。
+#
+# 封存逻辑搬到 packaging/build_common.py 的 font_datas()，与单文件包共用一份：
+# v2.0 的单文件包当时单独写了一套配置、忘了封存，结果字库以明文漏了出去。
 # ---------------------------------------------------------------------------
-if APP not in _sys.path:
-    _sys.path.insert(0, APP)
-from zti_lic import fonts as _zfonts  # noqa: E402
-
-_SEAL_DIR = _tempfile.mkdtemp(prefix="zti_fontseal_")
-# ZTI_FONT_V2
-_ZTI_KID = os.environ.get("ZTI_FONT_KID", "z1")
-_ZTI_KEY_FILE = os.path.normpath(os.path.join(
-    _bc.ROOT, "激活系统", "keys", "font_dek_%s.txt" % _ZTI_KID))
-_ZTI_DEK = None
-try:
-    with open(_ZTI_KEY_FILE, "r", encoding="ascii") as _f:
-        _ZTI_DEK = bytes.fromhex(_f.read().strip())
-except (OSError, ValueError):
-    raise SystemExit(
-        "[ZTi][致命] 未找到字体密钥 %s。\n"
-        "          请先运行： py -3 激活系统/tools/seal_fonts.py\n"
-        "          （1.3 的字体块必须有 DEK，不能再退回静态密钥）" % _ZTI_KEY_FILE)
-_SEALED = _zfonts.seal(
-    os.path.join(FONTS),
-    out_path=os.path.join(_SEAL_DIR, _zfonts.BLOB_NAME),
-    dek=_ZTI_DEK,
-    kid=_ZTI_KID if _ZTI_DEK else None,
-)
-print("[ZTi] 字体已加密：%d 个文件 / %.2f MB -> %s"
-      % (_SEALED["files"], _SEALED["bytes"] / 1048576, _SEALED["path"]))
-
-DATAS = [
-    (_SEALED["path"], "字体输出"),
-    (os.path.join(FONTS, "字库索引.json"), "字体输出"),
-    (os.path.join(APP, "fonts", "fontcal.json"), "fonts"),
-    (os.path.join(APP, "fonts", "fontcal_glyph.json"), "fonts"),
-    (os.path.join(APP, "vendor"), "vendor"),
-    (os.path.join(APP, "assets"), "assets"),
-]
+DATAS = _bc.font_datas()
 
 # 唯一的主程序：做题窗口
 a_main = Analysis([os.path.join(APP, "做题窗口.py")], pathex=[APP],
